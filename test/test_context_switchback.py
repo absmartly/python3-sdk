@@ -599,10 +599,10 @@ class ContextSwitchbackTest(SwitchbackTestCase):
         self.assertEqual(11, context.peek_variable_value("sb.arm", -1))
         self.assertEqual(0, context.get_pending_count())
         self.assertEqual(11, context.get_variable_value("sb.arm", -1))
-        # The Python SDK exposes every experiment visited on a shared key
-        # (v0.3.0 behaviour): the strict mismatch is recorded too.
+        # Only the key's winner is exposed (0.4.0 shared-key rule): the
+        # strict mismatch loses and records nothing.
         self.assert_published(
-            context, strict_mismatch_exposure(ANCHOR + HOUR + 3),
+            context,
             exposure(2, "exp_unit", 1, ANCHOR + HOUR + 3, full_on=True))
 
     def test_strict_mismatch_alone_on_a_key_returns_default(self):
@@ -611,7 +611,8 @@ class ContextSwitchbackTest(SwitchbackTestCase):
             audience=STRICT_GOLD_AUDIENCE, audienceStrict=True)])
         self.assertEqual(-1, context.peek_variable_value("sb.arm", -1))
         self.assertEqual(-1, context.get_variable_value("sb.arm", -1))
-        self.assertEqual(1, context.get_pending_count())
+        # Nothing wins the key, so nothing is exposed (0.4.0 rule).
+        self.assertEqual(0, context.get_pending_count())
 
     def test_traffic_miss_on_eligible_cluster_is_recorded(self):
         context = self.create_context([

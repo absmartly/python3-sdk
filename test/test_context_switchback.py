@@ -1908,6 +1908,45 @@ class JervasionRoundTwoTest(SwitchbackTestCase):
         self.assert_published(context, exposure(
             1, "exp_sb", EXPECTED_2_ARMS[0], ANCHOR + HOUR - 1))
 
+    def test_walk_double_handoff_after_a_switchback_keeps_the_reading(self):
+        # exp_a (a silent switchback) takes the walk's reading at HOUR-1.
+        # exp_b is a switchback when the walk reaches it; a refresh makes it
+        # a unit experiment before its switchback lock, and another makes
+        # it a switchback again before its unit lock. exp_b must resolve and
+        # expose at the walk's reading, not a later one.
+        silent = self._silent_exp_a()
+        unit = unit_twin(2, "exp_b", variants=[
+            {"name": "A", "config": json.dumps({"sb.arm": 0})},
+            {"name": "B", "config": json.dumps({"sb.arm": 1})}])
+        context = self.create_context([silent, switchback(2, "exp_b")])
+        original_sb = context._get_switchback_assignment
+        original_state = context._get_resolution_state
+        changes = []
+
+        def sb(name, at, now):
+            if name == "exp_b" and not changes:
+                changes.append("unit")
+                self.refresh_to(context, silent, unit)
+            return original_sb(name, at, now)
+
+        def unit_resolution(name):
+            # Inside the unit body, once it is resolving exp_b uncached.
+            if name == "exp_b" and changes == ["unit"]:
+                changes.append("sb")
+                self.refresh_to(context, silent, switchback(2, "exp_b"))
+            return original_state(name)
+
+        context._get_switchback_assignment = sb
+        context._get_resolution_state = unit_resolution
+        reads = iter([ANCHOR + HOUR - 1])
+        self.clock.millis = lambda: next(reads, ANCHOR + HOUR)
+        self.assertEqual(EXPECTED_2_ARMS[0],
+                         context.get_variable_value("sb.arm", -1))
+        del self.clock.millis
+        self.assertEqual(["unit", "sb"], changes)
+        self.assert_published(context, exposure(
+            2, "exp_b", EXPECTED_2_ARMS[0], ANCHOR + HOUR - 1))
+
     def test_walk_handoff_after_a_switchback_keeps_the_walk_reading(self):
         # exp_a (a silent switchback) takes the walk's reading at HOUR-1; a
         # refresh during exp_b's unit read makes exp_b a switchback, which
@@ -1918,16 +1957,11 @@ class JervasionRoundTwoTest(SwitchbackTestCase):
         context = self.create_context([silent, unit_twin(2, "exp_b")])
         readings = iter([ANCHOR + HOUR - 1])
         self.clock.millis = lambda: next(readings, ANCHOR + HOUR)
-        original = context._get_unit_assignment
-        done = []
 
-        def hooked(name, *args):
-            if name == "exp_b" and not done:
-                done.append(1)
-                self.refresh_to(context, silent, switchback(2, "exp_b"))
-            return original(name, *args)
+        def during():
+            self.refresh_to(context, silent, switchback(2, "exp_b"))
 
-        context._get_unit_assignment = hooked
+        restore, done = self._race_unit_read(context, "exp_b", during)
         value = context.get_variable_value("sb.arm", -1)
         del self.clock.millis
         self.assertEqual([1], done)
@@ -1942,16 +1976,11 @@ class JervasionRoundTwoTest(SwitchbackTestCase):
         context = self.create_context([silent, unit_twin(2, "exp_b")])
         readings = iter([ANCHOR + HOUR - 1])
         self.clock.millis = lambda: next(readings, ANCHOR + HOUR)
-        original = context._get_unit_assignment
-        done = []
 
-        def hooked(name, *args):
-            if name == "exp_b" and not done:
-                done.append(1)
-                self.refresh_to(context, silent, switchback(2, "exp_b"))
-            return original(name, *args)
+        def during():
+            self.refresh_to(context, silent, switchback(2, "exp_b"))
 
-        context._get_unit_assignment = hooked
+        restore, done = self._race_unit_read(context, "exp_b", during)
         value = context.peek_variable_value("sb.arm", -1)
         del self.clock.millis
         self.assertEqual([1], done)
@@ -2083,19 +2112,14 @@ class JervasionRoundTwoTest(SwitchbackTestCase):
             self.client.published.clear()
             context = self.create_context([silent, unit])
             self.clock.now = ANCHOR + 5
-            original = context._get_unit_assignment
-            done = []
 
-            def hooked(name, *args):
-                if name == "exp_b" and not done:
-                    done.append(1)
-                    self.refresh_to(context, silent, switchback(
-                        2, "exp_b", switchbackStartAt=ANCHOR + HOUR))
-                    context.peek_treatment("exp_b")
-                    self.refresh_to(context, silent, unit)
-                return original(name, *args)
+            def during():
+                self.refresh_to(context, silent, switchback(
+                    2, "exp_b", switchbackStartAt=ANCHOR + HOUR))
+                context.peek_treatment("exp_b")
+                self.refresh_to(context, silent, unit)
 
-            context._get_unit_assignment = hooked
+            restore, done = self._race_unit_read(context, "exp_b", during)
             self.assertEqual("unit", getattr(context, api)("sb.arm", -1),
                              api)
             self.assertEqual([1], done)
@@ -2116,21 +2140,16 @@ class JervasionRoundTwoTest(SwitchbackTestCase):
             {"name": "B", "config": json.dumps({"sb.arm": "unit"})}])
         context = self.create_context([silent, unit])
         self.clock.now = ANCHOR + 5
-        original = context._get_unit_assignment
-        done = []
 
-        def hooked(name, *args):
-            if name == "exp_b" and not done:
-                done.append(1)
-                self.refresh_to(context, silent, switchback(
-                    2, "exp_b", switchbackStartAt=start))
-                context.peek_treatment("exp_b")
-                self.refresh_to(context, silent, unit)
-            return original(name, *args)
+        def during():
+            self.refresh_to(context, silent, switchback(
+                2, "exp_b", switchbackStartAt=start))
+            context.peek_treatment("exp_b")
+            self.refresh_to(context, silent, unit)
 
-        context._get_unit_assignment = hooked
+        restore, done = self._race_unit_read(context, "exp_b", during)
         first = getattr(context, api)("sb.arm", -1)
-        context._get_unit_assignment = original
+        restore()
         second = getattr(context, api)("sb.arm", -1)
         context.get_treatment("exp_b")
         context.get_treatment("exp_b")
@@ -2154,20 +2173,15 @@ class JervasionRoundTwoTest(SwitchbackTestCase):
             context = self.create_context([silent, unit_twin(2, "exp_b",
                                                              fullOnVariant=1)])
             self.clock.now = ANCHOR + 5
-            original = context._get_unit_assignment
-            done = []
 
-            def hooked(name, *args):
-                if name == "exp_b" and not done:
-                    done.append(1)
-                    self.refresh_to(context, silent, switchback(
-                        2, "exp_b", switchbackStartAt=start))
-                    context.peek_treatment("exp_b")
-                    self.refresh_to(context, silent, unit_twin(
-                        2, "exp_b", fullOnVariant=1))
-                return original(name, *args)
+            def during():
+                self.refresh_to(context, silent, switchback(
+                    2, "exp_b", switchbackStartAt=start))
+                context.peek_treatment("exp_b")
+                self.refresh_to(context, silent, unit_twin(
+                    2, "exp_b", fullOnVariant=1))
 
-            context._get_unit_assignment = hooked
+            restore, done = self._race_unit_read(context, "exp_b", during)
             for _ in range(3):
                 self.assertEqual(1, context.get_treatment("exp_b"), start)
             self.assertEqual(["exp_b"], [e[1] for e in
@@ -2193,27 +2207,59 @@ class JervasionRoundTwoTest(SwitchbackTestCase):
                 context = self.create_context([silent, unit],
                                               overrides={"exp_b": 1})
                 self.clock.now = ANCHOR + 5
-                original = context._get_unit_assignment
-                done = []
 
-                def hooked(name, *args):
-                    if name == "exp_b" and not done:
-                        done.append(1)
-                        self.refresh_to(context, silent, sb)
-                        getattr(context, hook_read)("exp_b")
-                        self.refresh_to(context, silent, unit)
-                    return original(name, *args)
+                def during():
+                    self.refresh_to(context, silent, sb)
+                    getattr(context, hook_read)("exp_b")
+                    self.refresh_to(context, silent, unit)
 
-                context._get_unit_assignment = hooked
+                restore, done = self._race_unit_read(context, "exp_b", during)
                 self.assertEqual("unit B",
                                  getattr(context, api)("sb.arm", -1),
                                  (hook_read, api))
 
-    def _race_exp_b(self, context, during):
-        # Runs `during` once, when the unit path first resolves exp_b: on
-        # the walk's and the handoff's _get_unit_assignment, or on a unit
-        # read's get_assignment after its routing check, as it takes the
-        # context lock.
+    def test_unit_read_never_reuses_a_stale_switchback_slot(self):
+        # A unit read passes its routing check; a refresh then makes exp_b
+        # a pre-anchor switchback, an overridden read caches (and here
+        # exposes) its bare-name slot, and a refresh restores the unit
+        # definition or removes exp_b. The unit read must not return that
+        # slot: it resolves the current definition and exposes it.
+        silent = self._silent_exp_a()
+        sb = switchback(2, "exp_b", switchbackStartAt=ANCHOR + HOUR)
+        unit = unit_twin(2, "exp_b")
+        for restored in (unit, None):
+            for hook_read in ("peek_treatment", "get_treatment"):
+                self.client.published.clear()
+                context = self.create_context([silent, unit],
+                                              overrides={"exp_b": 1})
+                self.clock.now = ANCHOR + 5
+
+                def during():
+                    self.refresh_to(context, silent, sb)
+                    getattr(context, hook_read)("exp_b")
+                    self.refresh_to(context, *([silent, restored]
+                                               if restored else [silent]))
+
+                restore, done = self._race_unit_read(context, "exp_b", during)
+                self.assertEqual(1, context.get_treatment("exp_b"))
+                restore()
+                self.assertEqual([1], done)
+                case = (restored is not None, hook_read)
+                stale = context.assignment_cache.get("exp_b")
+                self.assertFalse(stale.switchback, case)
+                self.assertNotIn("exp_b", context._switchback_epochs, case)
+                exposures = [(e[0], e[1], e[3]) for e in
+                             self.published_exposures(context)]
+                expected = [(2 if restored else 0, "exp_b", 1)]
+                if hook_read == "get_treatment":
+                    expected.insert(0, (2, "exp_b", 1))
+                self.assertEqual(expected, exposures, case)
+
+    def _race_unit_read(self, context, name, during):
+        # Runs `during` once, when the unit path first resolves `name`: as a
+        # unit read's get_assignment (past its routing check) takes the
+        # context lock, or on the walk's and the handoff's
+        # _get_unit_assignment, whichever comes first.
         original = context._get_unit_assignment
         original_get = context.get_assignment
         lock = context.context_lock
@@ -2221,30 +2267,42 @@ class JervasionRoundTwoTest(SwitchbackTestCase):
         done = []
         armed = []
 
-        def race(name):
-            if name == "exp_b" and not done:
+        def race(target):
+            if target == name and not done:
                 done.append(1)
                 during()
 
-        def hooked(name, *args):
-            race(name)
-            return original(name, *args)
+        def hooked(target, *args):
+            race(target)
+            return original(target, *args)
 
-        def hooked_get(name, *args, **kwargs):
-            if name == "exp_b" and not done and \
-                    name not in context._switchback_names:
-                armed.append(name)
-            return original_get(name, *args, **kwargs)
+        def hooked_get(target, *args, **kwargs):
+            if target == name and not done and \
+                    target not in context._switchback_names:
+                armed.append(target)
+            try:
+                return original_get(target, *args, **kwargs)
+            finally:
+                if armed:
+                    armed.pop()
 
         def acquire_read():
             if armed:
                 race(armed.pop())
             acquire()
 
+        def restore():
+            context._get_unit_assignment = original
+            context.get_assignment = original_get
+            lock.acquire_read = acquire
+
         context._get_unit_assignment = hooked
         context.get_assignment = hooked_get
         lock.acquire_read = acquire_read
-        return original
+        return restore, done
+
+    def _race_exp_b(self, context, during):
+        return self._race_unit_read(context, "exp_b", during)[0]
 
     def _silent_exp_a(self):
         return switchback(1, "exp_a", unitType="other_id",
@@ -2269,12 +2327,12 @@ class JervasionRoundTwoTest(SwitchbackTestCase):
                     context.peek_treatment("exp_b")
                     self.refresh_to(context, silent)
 
-                original = self._race_exp_b(context, during)
+                restore = self._race_exp_b(context, during)
                 if api == "get_treatment":
                     context.get_treatment("exp_b")
                 else:
                     context.get_variable_value("sb.arm", -1)
-                context._get_unit_assignment = original
+                restore()
                 context.get_treatment("exp_b")
                 context.get_treatment("exp_b")
                 names = [e[1] for e in self.published_exposures(context)]
@@ -2297,9 +2355,9 @@ class JervasionRoundTwoTest(SwitchbackTestCase):
                 self.refresh_to(context, silent, live)
                 context.get_treatment("exp_b")
 
-            original = self._race_exp_b(context, during)
+            restore = self._race_exp_b(context, during)
             context.get_treatment("exp_b")
-            context._get_unit_assignment = original
+            restore()
             context.get_treatment("exp_b")
             # Before its anchor the switchback is a silent control.
             self.assertEqual(["exp_b"] if start == ANCHOR else [],
@@ -2318,9 +2376,9 @@ class JervasionRoundTwoTest(SwitchbackTestCase):
             context.peek_treatment("exp_b")
             self.refresh_to(context, silent, unit)
 
-        original = self._race_exp_b(context, during)
+        restore = self._race_exp_b(context, during)
         context.get_treatment("exp_b")
-        context._get_unit_assignment = original
+        restore()
         self.assertNotIn("exp_b", context._switchback_names)
         calls = []
         lookup = context._get_switchback_assignment
@@ -2377,9 +2435,9 @@ class JervasionRoundTwoTest(SwitchbackTestCase):
             context.peek_treatment("exp_b")
             self.refresh_to(context, silent, unit)
 
-        original = self._race_exp_b(context, during)
+        restore = self._race_exp_b(context, during)
         context.get_treatment("exp_b")
-        context._get_unit_assignment = original
+        restore()
         self.assertEqual(["exp_b"], [
             key for key in context.assignment_cache
             if (key[0] if isinstance(key, tuple) else key) == "exp_b"])
@@ -2399,18 +2457,13 @@ class JervasionRoundTwoTest(SwitchbackTestCase):
             context = self.create_context([silent, unit_twin(2, "exp_b")],
                                           overrides={"exp_b": 1})
             self.clock.now = ANCHOR + 5
-            original = context._get_unit_assignment
-            done = []
 
-            def hooked(name, *args):
-                if name == "exp_b" and not done:
-                    done.append(1)
-                    self.refresh_to(context, silent, sb)
-                    context.peek_treatment("exp_b")
-                    self.refresh_to(context, silent)
-                return original(name, *args)
+            def during():
+                self.refresh_to(context, silent, sb)
+                context.peek_treatment("exp_b")
+                self.refresh_to(context, silent)
 
-            context._get_unit_assignment = hooked
+            restore, done = self._race_unit_read(context, "exp_b", during)
             self.assertEqual(-1, getattr(context, api)("sb.arm", -1), api)
             self.assertEqual([], self.published_exposures(context), api)
 
@@ -2622,11 +2675,22 @@ class NoSwitchbackCostTest(SwitchbackTestCase):
             return original(name, *args)
 
         context._get_unit_assignment = spy
+        handed_off = []
+        hand_off = context._hand_off
+
+        def spy_hand_off(name, *args):
+            handed_off.append(name)
+            return hand_off(name, *args)
+
+        context._hand_off = spy_hand_off
         context.peek_treatment("exp_sb")
         context.get_treatment("exp_sb")
         context.get_assignment("exp_sb")
         context.peek_variable_value("sb.arm", -1)
         self.assertNotIn("exp_sb", seen)
+        # Routed before the unit body: it never reaches the unit path's
+        # late handoff either.
+        self.assertEqual([], handed_off)
 
     def test_unit_reads_leave_the_switchback_read_time_alone(self):
         context = self.create_context([unit_twin(1, "exp_unit")])

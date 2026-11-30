@@ -38,7 +38,14 @@ def analysis_field(name):
 # a unit name when a refresh restored a unit definition, but the switchback
 # path then returns None for it and the unit path resolves it, so neither
 # changes a result. The cost they would add is outside these probes; the
-# unit fast paths are pinned by the routing tests.
+# unit fast paths are pinned by the routing tests. Also not probed: making
+# _assignment_at's fallback read the clock again (get_assignment instead of
+# _get_assignment_at with the walk's reading). Only the shared-key walk
+# reaches it, after a refresh changed the definition mid-walk, and that
+# refresh always invalidates the walk, which then retries at its kept
+# reading: the slot resolved at the later reading is neither returned nor
+# exposed. test_walk_double_handoff_after_a_switchback_keeps_the_reading
+# pins the result.
 MUTANTS = [
     # Cluster order and serving unit.
     ("cluster-order-sorted", SERVING,
@@ -132,12 +139,9 @@ MUTANTS = [
     ("non-positive-period-servable", CONTEXT,
      "self.period_ms is not None and self.period_ms > 0 and \\",
      "self.period_ms is not None and self.period_ms != 0 and \\"),
-    ("historic-exposed-at-ignored", CONTEXT,
-     "            now = exposed_at if exposed_at is not None else \\\n"
-     "                self.clock.millis()\n"
-     "            assignment = self._assignment_at(",
-     "            now = self.clock.millis()\n"
-     "            assignment = self._assignment_at("),
+    ('historic-exposed-at-ignored', CONTEXT,
+     '                if now is None:\n                    now = exposed_at if exposed_at is not None else \\\n                        self.clock.millis()\n',
+     '                if now is None:\n                    now = self.clock.millis()\n'),
     # Carryover, burn-in and burn-out (and the estimand) are analysis-only:
     # making any of them identity re-exposes on a refresh.
     ("carryover-is-identity", CONTEXT,
@@ -271,21 +275,16 @@ MUTANTS = [
      "                list(cached.traffic_split or []):",
      "        if list(data.trafficSplit or []) != \\\n"
      "                list(cached.traffic_split or []):"),
-    ("randomization-type-case-insensitive", CONTEXT,
-     '    return getattr(experiment, "randomizationType", None) == '
-     '"switchback"',
-     '    return str(getattr(experiment, "randomizationType", None))'
-     '.lower() == "switchback"'),
+    ('randomization-type-case-insensitive', CONTEXT,
+     '            if randomization is not None and randomization == "switchback":',
+     '            if str(randomization).lower() == "switchback":'),
     ("switchback-names-not-pruned", CONTEXT,
      "                self._prune_switchback_names()\n           "
      "     return None",
      "                return None"),
-    ("names-without-pending-epochs", CONTEXT,
-     "            self._switchback_names = frozenset(\n"
-     "                [e.data.name for e in switchbacks] +\n"
-     "                list(self._switchback_epochs))",
-     "            self._switchback_names = frozenset(\n"
-     "                [e.data.name for e in switchbacks])"),
+    ('names-without-pending-epochs', CONTEXT,
+     '                self._switchback_names = frozenset(\n                    [e.data.name for e in switchbacks] +\n                    list(self._switchback_epochs))',
+     '                self._switchback_names = frozenset(\n                    [e.data.name for e in switchbacks])'),
     ("name-not-kept-on-first-epoch", CONTEXT,
      "                self._switchback_names = \\\n"
      "                    self._switchback_names | {experiment_name}",
@@ -352,19 +351,12 @@ MUTANTS = [
      "None:\n                return None\n"
      "            if experiment_name in self._switchback_epochs:",
      "            if experiment_name in self._switchback_epochs:"),
-    ("unit-read-path-applies-switchback", CONTEXT,
-     "                if experiment is not None and \\\n"
-     "                        experiment.switchback is not None:\n"
-     "                    return None\n"
-     "                if assignment.switchback:",
-     "                if assignment.switchback:"),
-    ("zero-time-is-absent", CONTEXT,
-     "            now = exposed_at if exposed_at is not None else \\\n"
-     "                self.clock.millis()\n"
-     "            assignment = self._assignment_at(",
-     "            now = exposed_at if exposed_at else \\\n"
-     "                self.clock.millis()\n"
-     "            assignment = self._assignment_at("),
+    ('unit-read-path-applies-switchback', CONTEXT,
+     '                if (experiment is not None and\n                        experiment.switchback is not None) or \\\n                        assignment.switchback:',
+     '                if assignment.switchback:'),
+    ('zero-time-is-absent', CONTEXT,
+     '                if now is None:\n                    now = exposed_at if exposed_at is not None else \\\n                        self.clock.millis()\n',
+     '                if now is None:\n                    now = exposed_at if exposed_at else \\\n                        self.clock.millis()\n'),
     ("resolved-zero-is-absent", CONTEXT,
      "            assignment, resolved_at if resolved_at is not None\n",
      "            assignment, resolved_at if resolved_at\n"),
@@ -396,30 +388,20 @@ MUTANTS = [
      "            if cached_serving is None or \\\n"
      "                    cached_serving.status == switchback_serving.ABSENT:",
      "            if cached_serving is None:"),
-    ("unit-revalidation-applies-switchback", CONTEXT,
-     "                    experiment = self.get_experiment(experiment_name)\n"
-     "                    if experiment is not None and \\\n"
-     "                            experiment.switchback is not None:\n"
-     "                        return None\n",
-     "                    experiment = self.get_experiment("
-     "experiment_name)\n"),
+    ('unit-revalidation-applies-switchback', CONTEXT,
+     '                    if experiment is not None and \\\n                            experiment.switchback is not None:\n                        handoff = True\n                    elif experiment is not None and \\',
+     '                    if experiment is not None and \\'),
     ("huge-int-raises", KEYS,
      "        try:\n            return str(int(value))\n"
      "        except ValueError:",
      "        try:\n            return str(int(value))\n"
      "        except ZeroDivisionError:"),
-    ("variable-walk-clock-for-every-key", CONTEXT,
-     "            if name in self._switchback_names:\n"
-     "                if now is None:\n"
-     "                    now = self.clock.millis()",
-     "            if self._switchback_names:\n"
-     "                if now is None:\n"
-     "                    now = self.clock.millis()"),
-    ("walk-handoff-only-when-exposing", CONTEXT,
-     "                assignment = self.get_assignment(name) if now is None "
-     "\\\n",
-     "                assignment = self.get_assignment(name) if now is None "
-     "or not expose \\\n"),
+    ('variable-walk-clock-for-every-key', CONTEXT,
+     '            if now is None:\n                # Until a switchback is visited',
+     '            if now is None and self._switchback_names:\n                now = self.clock.millis()\n            if now is None:\n                # Until a switchback is visited'),
+    ('walk-handoff-only-when-exposing', CONTEXT,
+     '                if assignment.switchback:\n                    now = self._switchback_read.now',
+     '                if assignment.switchback and expose:\n                    now = self._switchback_read.now'),
     ("treatment-retry-exposes-without-time", CONTEXT,
      "                if assignment.exposed.value or \\\n"
      "                        self._expose_at(assignment, None):\n"
@@ -429,9 +411,9 @@ MUTANTS = [
      "                        self._expose(assignment):\n"
      "                    break\n"
      "        return assignment.variant"),
-    ("walk-unit-branch-rereads-clock", CONTEXT,
-     "                    else self._unit_first_at(name, now)",
-     "                    else self.get_assignment(name)"),
+    ('walk-unit-branch-rereads-clock', CONTEXT,
+     '                assignment = self._unit_first_at(name, now)',
+     '                assignment = self.get_assignment(name)'),
     ("unit-first-writes-read-time", CONTEXT,
      "    def _unit_first_at(self, experiment_name, now):\n",
      "    def _unit_first_at(self, experiment_name, now):\n"
@@ -447,29 +429,18 @@ MUTANTS = [
      "    def _unit_first_at(self, experiment_name, now):\n"
      "        if experiment_name not in self.assignment_cache:\n"
      "            return self._assignment_at(experiment_name, None, now)\n"),
-    ("guard-silent-only", CONTEXT,
-     "                if assignment.switchback:\n"
-     "                    # A switchback slot left",
-     "                if assignment.switchback_silent:\n"
-     "                    # A switchback slot left"),
-    ("guard-unexposed-only", CONTEXT,
-     "                if assignment.switchback:\n"
-     "                    # A switchback slot left",
-     "                if assignment.switchback and "
-     "not assignment.exposed.value:\n"
-     "                    # A switchback slot left"),
-    ("guard-not-overridden-only", CONTEXT,
-     "                if assignment.switchback:\n"
-     "                    # A switchback slot left",
-     "                if assignment.switchback and "
-     "experiment_name not in self.overrides:\n"
-     "                    # A switchback slot left"),
-    ("guard-installed-only", CONTEXT,
-     "                if assignment.switchback:\n"
-     "                    # A switchback slot left",
-     "                if assignment.switchback and "
-     "experiment is not None:\n"
-     "                    # A switchback slot left"),
+    ('guard-silent-only', CONTEXT,
+     '                        experiment.switchback is not None) or \\\n                        assignment.switchback:',
+     '                        experiment.switchback is not None) or \\\n                        assignment.switchback_silent:'),
+    ('guard-unexposed-only', CONTEXT,
+     '                        experiment.switchback is not None) or \\\n                        assignment.switchback:',
+     '                        experiment.switchback is not None) or \\\n                        (assignment.switchback and not assignment.exposed.value):'),
+    ('guard-not-overridden-only', CONTEXT,
+     '                        experiment.switchback is not None) or \\\n                        assignment.switchback:',
+     '                        experiment.switchback is not None) or \\\n                        (assignment.switchback and experiment_name not in self.overrides):'),
+    ('guard-installed-only', CONTEXT,
+     '                        experiment.switchback is not None) or \\\n                        assignment.switchback:',
+     '                        experiment.switchback is not None) or \\\n                        (assignment.switchback and experiment is not None):'),
     ("unit-write-keeps-stale-epoch", CONTEXT,
      "            if experiment_name in self._switchback_epochs:\n"
      "                # The name was a switchback until a refresh",
@@ -509,40 +480,26 @@ MUTANTS = [
      "                self._switchback_epochs.pop(experiment_name, None)\n"
      "                self._prune_switchback_names()\n"
      "            assignment = Assignment()"),
-    ("unit-cache-reuses-switchback-slot", CONTEXT,
-     "                if assignment.switchback:\n"
-     "                    # A switchback slot left",
-     "                if False:\n"
-     "                    # A switchback slot left"),
+    ('unit-cache-reuses-switchback-slot', CONTEXT,
+     '                        experiment.switchback is not None) or \\\n                        assignment.switchback:',
+     '                        experiment.switchback is not None):'),
     ("unit-first-skipped-after-a-switchback", CONTEXT,
      "        assignment = self._get_unit_assignment(experiment_name, None)\n"
      "        if assignment is not None:\n"
      "            return assignment\n"
      "        return self._assignment_at(experiment_name, None, now)",
      "        return self._assignment_at(experiment_name, None, now)"),
-    ("unit-fast-path-for-every-name", CONTEXT,
-     "        if experiment_name not in self._switchback_names:\n"
-     "            # Unit experiments keep",
-     "        if True:\n"
-     "            # Unit experiments keep"),
-    ("unit-fast-path-removed", CONTEXT,
-     "        if experiment_name not in self._switchback_names:\n"
-     "            # Unit experiments keep",
-     "        if False:\n"
-     "            # Unit experiments keep"),
-    ("variable-walk-reads-per-experiment", CONTEXT,
-     "                if now is None:\n"
-     "                    now = self.clock.millis()\n"
-     "                assignment = self._assignment_at(name, None, now)",
-     "                now = self.clock.millis()\n"
-     "                assignment = self._assignment_at(name, None, now)"),
+    ('unit-fast-path-for-every-name', CONTEXT,
+     '        if not _unit_only and experiment_name in self._switchback_names:\n            return self._get_assignment_at(',
+     '        if False:\n            return self._get_assignment_at('),
+    ('unit-fast-path-removed', CONTEXT,
+     '        if not _unit_only and experiment_name in self._switchback_names:\n            return self._get_assignment_at(',
+     '        if not _unit_only:\n            return self._get_assignment_at('),
+    ('variable-walk-reads-per-experiment', CONTEXT,
+     '            elif name in self._switchback_names:\n                assignment = self._assignment_at(name, None, now)',
+     '            elif name in self._switchback_names:\n                now = self.clock.millis()\n                assignment = self._assignment_at(name, None, now)'),
     ("hook-view-loses-retirement", CONTEXT,
      "            view._origin = assignment\n", ""),
-    ("variable-fallback-rereads-clock", CONTEXT,
-     "        return self._get_assignment_at(experiment_name, exposed_at, "
-     "now)",
-     "        return self.get_assignment(experiment_name, "
-     "exposed_at=exposed_at)"),
     ("expose-at-ignores-handoff-time", CONTEXT,
      "            if resolved_at is None:\n"
      "                resolved_at = getattr(self._switchback_read, \"now\", "

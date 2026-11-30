@@ -548,6 +548,24 @@ MUTANTS = [
      "    buffers.put_uint32(buffer, 4, (seed >> 32) & 0xffffffff)",
      "    buffers.put_uint32(buffer, 4, seed & 0xffffffff)\n"
      "    buffers.put_uint32(buffer, 0, (seed >> 32) & 0xffffffff)"),
+    # Per-context switchback state is made on first use, not per context.
+    ("switchback-read-made-eagerly", CONTEXT,
+     "        self.publish_delay = config.publish_delay\n",
+     "        self.publish_delay = config.publish_delay\n"
+     "        self._switchback_read = threading.local()\n"),
+    ("custom-field-coerced-under-data-lock", CONTEXT,
+     "        finally:\n            self.data_lock.release_read()\n\n"
+     "        if field is None:\n            return None\n",
+     "            if field is not None and field_attr == 'value':\n"
+     "                return self._coerce_custom_field_value(\n"
+     "                    experiment_name, key, field.type, field.value)\n"
+     "        finally:\n            self.data_lock.release_read()\n\n"
+     "        if field is None:\n            return None\n"),
+    ("unit-attempt-through-the-override", CONTEXT,
+     "        return Context.get_assignment(self, experiment_name, exposed_at,\n"
+     "                                      _unit_only=True)",
+     "        return self.get_assignment(experiment_name, exposed_at,\n"
+     "                                   _unit_only=True)"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * i)"),

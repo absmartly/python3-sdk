@@ -2799,3 +2799,98 @@ class NoSwitchbackCostTest(SwitchbackTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SdkReviewD06faddTest(SwitchbackTestCase):
+    """Released contracts the unit-path routing must keep (sdk-review on
+    d06fadd)."""
+
+    def test_reentrant_custom_field_callbacks_never_hang_two_threads(self):
+        # A malformed json custom field logs an error to the customer's
+        # logger, which reads the context. Two threads reading the field at
+        # once must both finish: the field is coerced outside data_lock.
+        from sdk.context_event_logger import ContextEventLogger, EventType
+        unit = unit_twin(1, "exp_unit", customFieldValues=[
+            {"name": "meta", "value": "{not json", "type": "json"}])
+        gate = threading.Barrier(2, timeout=5)
+        context = None
+
+        class ReentrantLogger(ContextEventLogger):
+            def handle_event(self, event_type, data):
+                if event_type == EventType.ERROR and \
+                        threading.current_thread().name.startswith("w"):
+                    try:
+                        gate.wait()
+                    except threading.BrokenBarrierError:
+                        pass
+                    context.peek_treatment("exp_unit")
+
+        self.logger = ReentrantLogger()
+        context = self.create_context([unit])
+        results = {}
+
+        def read(i):
+            results[i] = context.get_custom_field_value("exp_unit", "meta")
+
+        threads = [threading.Thread(target=read, args=(i,), name="w%d" % i,
+                                    daemon=True) for i in range(2)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(10)
+        self.assertEqual([], [t.name for t in threads if t.is_alive()])
+        self.assertEqual({0: None, 1: None}, results)
+
+    def test_released_get_assignment_override_survives_a_switchback_walk(self):
+        # A subclass overriding get_assignment with its released signature
+        # (no _unit_only). A variable walk that visits a switchback first
+        # and then a unit candidate must not route through the override's
+        # signature.
+        from sdk.context import Context
+
+        class CustomerContext(Context):
+            calls = []
+
+            def get_assignment(self, experiment_name, exposed_at=None):
+                CustomerContext.calls.append(experiment_name)
+                return super().get_assignment(experiment_name, exposed_at)
+
+        unit = unit_twin(3, "exp_unit", fullOnVariant=1, variants=[
+            {"name": "A", "config": json.dumps({"sb.arm": 10})},
+            {"name": "B", "config": json.dumps({"sb.arm": 11})}])
+        strict = switchback(2, audience=STRICT_GOLD_AUDIENCE,
+                            audienceStrict=True)
+        self.clock.now = ANCHOR + HOUR + 3
+        plain = self.create_context([strict, unit])
+        context = CustomerContext.__new__(CustomerContext)
+        context.__dict__.update(plain.__dict__)
+        self.assertEqual(11, context.peek_variable_value("sb.arm", -1))
+        self.assertEqual(11, context.get_variable_value("sb.arm", -1))
+        self.assertEqual(1, context.get_treatment("exp_unit"))
+        self.assertIn("exp_sb", CustomerContext.calls)
+        self.assert_published(context, exposure(
+            3, "exp_unit", 1, ANCHOR + HOUR + 3, full_on=True))
+
+    def test_context_without_switchbacks_never_makes_switchback_state(self):
+        # The per-context switchback state stays the shared class defaults
+        # until a switchback is resolved, so building a context costs what
+        # it did in 0.4.0.
+        from sdk import context as context_module
+        context = self.create_context([unit_twin(1, "exp_unit"),
+                                       unit_twin(2, "exp_other")])
+        context.get_treatment("exp_unit")
+        context.peek_treatment("exp_other")
+        context.get_variable_value("sb.arm", -1)
+        context.peek_variable_value("sb.arm", -1)
+        for name in ("_switchback_read", "_switchback_epochs",
+                     "_switchback_generations"):
+            self.assertNotIn(name, vars(context), name)
+        self.assertIs(context_module._NO_SWITCHBACK_READ,
+                      context._switchback_read)
+        # set_data installs the shared empty names, never a new set.
+        self.assertIs(context_module._NO_SWITCHBACK_NAMES,
+                      context._switchback_names)
+        switchbacks = self.create_context([switchback()])
+        switchbacks.get_treatment("exp_sb")
+        self.assertIn("_switchback_read", vars(switchbacks))
+        self.assertIn("_switchback_epochs", vars(switchbacks))

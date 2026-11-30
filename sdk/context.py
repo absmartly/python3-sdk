@@ -1571,7 +1571,7 @@ class Context:
     def _get_custom_field(self, experiment_name: str, key: str, field_attr: str):
         self.check_ready(True)
 
-        result = None
+        field = None
         try:
             self.data_lock.acquire_read()
 
@@ -1579,17 +1579,21 @@ class Context:
                 custom_field_value = self.context_custom_fields[experiment_name]
                 if key in custom_field_value:
                     field = custom_field_value[key]
-                    if field_attr == 'value':
-                        result = self._coerce_custom_field_value(
-                            experiment_name, key, field.type, field.value
-                        )
-                    else:
-                        result = getattr(field, field_attr)
-
         finally:
             self.data_lock.release_read()
 
-        return result
+        if field is None:
+            return None
+        # Coerced after the lock is released: a json value runs the
+        # customer's variable parser and may log an error to the customer's
+        # event logger, either of which may read the context, and a read
+        # takes data_lock's write side, which cannot be upgraded to while
+        # another thread holds the read side here.
+        if field_attr == 'value':
+            return self._coerce_custom_field_value(
+                experiment_name, key, field.type, field.value
+            )
+        return getattr(field, field_attr)
 
     def _coerce_custom_field_value(self, experiment_name, key, field_type, raw_value):
         # Parse the stored raw value lazily, matching the canonical JS SDK:
@@ -1769,8 +1773,11 @@ class Context:
 
     def _get_unit_assignment(self, experiment_name, exposed_at):
         # None when the installed definition turns out to be a switchback.
-        return self.get_assignment(experiment_name, exposed_at,
-                                   _unit_only=True)
+        # Context's own body, not self.get_assignment: a subclass may
+        # override get_assignment with its released signature, which has no
+        # _unit_only.
+        return Context.get_assignment(self, experiment_name, exposed_at,
+                                      _unit_only=True)
 
     def get_assignment(self, experiment_name: str, exposed_at: int = None,
                        *, _unit_only: bool = False):

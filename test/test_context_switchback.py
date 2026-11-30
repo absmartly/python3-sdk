@@ -1713,16 +1713,20 @@ class JervasionRoundTwoTest(SwitchbackTestCase):
             1, "exp_sb", EXPECTED_2_ARMS[0], ANCHOR))
 
     def test_two_refresh_handoffs_never_return_none(self):
+        # A refresh makes exp_sb a switchback once the unit read has passed
+        # its routing check, and another makes it a unit experiment again
+        # before the switchback lock: the read still returns a variant.
         context = self.create_context([unit_twin(1, "exp_sb")])
-        original_unit = context._get_unit_assignment
+        lock = context.context_lock
+        acquire = lock.acquire_read
         original_sb = context._get_switchback_assignment
         changes = []
 
-        def unit(name, at):
+        def unit_lock():
             if not changes:
                 changes.append("sb")
                 self.refresh_to(context, switchback())
-            return original_unit(name, at)
+            acquire()
 
         def sb(name, at, now):
             if changes == ["sb"]:
@@ -1731,7 +1735,7 @@ class JervasionRoundTwoTest(SwitchbackTestCase):
                 self.refresh_to(context, unit_data)
             return original_sb(name, at, now)
 
-        context._get_unit_assignment = unit
+        lock.acquire_read = unit_lock
         context._get_switchback_assignment = sb
         self.assertEqual(1, context.peek_treatment("exp_sb"))
         self.assertEqual(["sb", "unit"], changes)
@@ -1994,7 +1998,9 @@ class JervasionRoundTwoTest(SwitchbackTestCase):
         context.get_variable_value("sb.arm", -1)
         context.peek_variable_value("sb.arm", -1)
         self.assertEqual(["exp_a", "exp_a"], seen)
-        self.assertEqual(["exp_a", "exp_a"], routed)
+        # exp_a is routed by get_assignment's handoff; exp_b, after the
+        # walk's reading, never reaches the switchback route.
+        self.assertEqual([], routed)
 
     def test_mixed_walk_writes_no_read_time_for_unit_candidates(self):
         # After the walk reads the clock at exp_a, the unit candidate exp_b
@@ -2004,25 +2010,46 @@ class JervasionRoundTwoTest(SwitchbackTestCase):
                                                         CLUSTER_PATH))
         self.clock.now = ANCHOR + 5
 
+        resolving = []
+        visits = []
+
         class Recorder:
             def __setattr__(self, name, value):
-                writes.append(name)
+                # Only writes made while the unit candidate resolves.
+                if resolving:
+                    writes.append(name)
                 object.__setattr__(self, name, value)
+
+        def record(context):
+            context._switchback_read = Recorder()
+            original = context._unit_first_at
+
+            def unit_first_at(name, now):
+                self.assertEqual("exp_b", name)
+                visits.append(name)
+                resolving.append(name)
+                try:
+                    return original(name, now)
+                finally:
+                    resolving.pop()
+
+            context._unit_first_at = unit_first_at
 
         # First (uncached) resolution through each API, then cached reads.
         for api in ("get_variable_value", "peek_variable_value"):
             context = self.create_context([silent, unit_twin(2, "exp_b")])
             writes = []
-            context._switchback_read = Recorder()
+            record(context)
             getattr(context, api)("sb.arm", -1)
             self.assertEqual([], writes, api)
         context = self.create_context([silent, unit_twin(2, "exp_b")])
         context.get_variable_value("sb.arm", -1)
         writes = []
-        context._switchback_read = Recorder()
+        record(context)
         context.get_variable_value("sb.arm", -1)
         context.peek_variable_value("sb.arm", -1)
         self.assertEqual([], writes)
+        self.assertEqual(["exp_b"] * 4, visits)
 
     def test_unit_key_walk_next_to_a_switchback_writes_no_read_time(self):
         unit = unit_twin(2, "exp_unit", variants=[
@@ -2183,17 +2210,40 @@ class JervasionRoundTwoTest(SwitchbackTestCase):
                                  (hook_read, api))
 
     def _race_exp_b(self, context, during):
-        # Runs `during` once, when the unit path first resolves exp_b.
+        # Runs `during` once, when the unit path first resolves exp_b: on
+        # the walk's and the handoff's _get_unit_assignment, or on a unit
+        # read's get_assignment after its routing check, as it takes the
+        # context lock.
         original = context._get_unit_assignment
+        original_get = context.get_assignment
+        lock = context.context_lock
+        acquire = lock.acquire_read
         done = []
+        armed = []
 
-        def hooked(name, *args):
+        def race(name):
             if name == "exp_b" and not done:
                 done.append(1)
                 during()
+
+        def hooked(name, *args):
+            race(name)
             return original(name, *args)
 
+        def hooked_get(name, *args, **kwargs):
+            if name == "exp_b" and not done and \
+                    name not in context._switchback_names:
+                armed.append(name)
+            return original_get(name, *args, **kwargs)
+
+        def acquire_read():
+            if armed:
+                race(armed.pop())
+            acquire()
+
         context._get_unit_assignment = hooked
+        context.get_assignment = hooked_get
+        lock.acquire_read = acquire_read
         return original
 
     def _silent_exp_a(self):

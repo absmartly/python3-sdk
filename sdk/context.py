@@ -1543,22 +1543,38 @@ class Context:
             # A subclass override is consulted for a unit candidate, as in
             # 0.4.0; a switchback it hands back is resolved again at the
             # walk's reading.
-            assignment = self.get_assignment(experiment_name)
-            if not assignment.switchback:
-                return assignment
-            return self._assignment_at(experiment_name, None, now)
+            return self._override_assignment_at(experiment_name, None, now)
         assignment = self._get_unit_assignment(experiment_name, None)
         if assignment is not None:
             return assignment
         return self._assignment_at(experiment_name, None, now)
 
     def _assignment_at(self, experiment_name, exposed_at, now):
+        if getattr(self.get_assignment, "__func__", None) is not \
+                Context.get_assignment:
+            return self._override_assignment_at(experiment_name, exposed_at,
+                                                now)
         if experiment_name in self._switchback_names:
             assignment = self._get_switchback_assignment(
                 experiment_name, exposed_at, now)
             if assignment is not None:
                 return assignment
         return self._get_assignment_at(experiment_name, exposed_at, now)
+
+    def _override_assignment_at(self, experiment_name, exposed_at, now):
+        # Scope the clock reading to this lookup, not to the last lookup on
+        # the thread. A released-signature override can call super(), copy
+        # its result and perform nested reads without losing its changes or
+        # moving the outer exposure into the nested read's period.
+        read = self._switchback_read
+        if read is _NO_SWITCHBACK_READ:
+            read = self._make_switchback_read()
+        previous = getattr(read, "scope", None)
+        read.scope = (experiment_name, now)
+        try:
+            return self.get_assignment(experiment_name, exposed_at)
+        finally:
+            read.scope = previous
 
     def get_variable_keys(self):
         """Map each variable key to the name of one experiment defining it.
@@ -1784,6 +1800,9 @@ class Context:
         read = self._switchback_read
         if read is _NO_SWITCHBACK_READ:
             read = self._make_switchback_read()
+        scope = getattr(read, "scope", None)
+        if scope is not None and scope[0] == experiment_name:
+            now = scope[1]
         read.now = None
         read.slot = None
         handed_off = False

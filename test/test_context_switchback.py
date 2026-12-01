@@ -1811,8 +1811,10 @@ class JervasionRoundTwoTest(SwitchbackTestCase):
 
         context.queue_exposure = hook
         self.assertEqual(1, context.get_treatment("exp_sb"))
-        self.assertEqual(1, context.get_treatment("exp_sb"))
         self.assertEqual(1, context.get_pending_count())
+        self.assertEqual(2, len(calls))
+        self.assertEqual(1, context.get_treatment("exp_sb"))
+        self.assertEqual(2, len(calls))
 
     def test_variable_read_handoff_keeps_the_period_time(self):
         # A refresh installs the switchback while a variable read is on the
@@ -3171,6 +3173,7 @@ class JervasionRound7Test(SwitchbackTestCase):
 
         for api in ("get_treatment", "get_variable_value"):
             self.client.published.clear()
+            self.clock.now = ANCHOR
             plain = self.create_context([switchback(),
                                          switchback(2, "exp_other",
                                                     variants=[
@@ -3186,6 +3189,7 @@ class JervasionRound7Test(SwitchbackTestCase):
                 value = context.get_treatment("exp_sb")
             else:
                 value = context.get_variable_value("sb.arm", -1)
+            self.assertFalse(context.nest, "the override must actually run")
             self.assertEqual(EXPECTED_2_ARMS[0], value, api)
             stamps = [(e[1], e[4]) for e in self.published_exposures(context)
                       if e[1] == "exp_sb"]
@@ -3335,6 +3339,178 @@ class JervasionRound7Test(SwitchbackTestCase):
         slot = context.assignment_cache[("exp_sb", 0)]
         self.assertLess(slot.attrs_seq, context._attrs_seq)
         self.assertEqual(0, context.peek_treatment("exp_sb"))
+
+
+class Review86c9a79Test(SwitchbackTestCase):
+    def subclass_context(self, cls, experiments, **kwargs):
+        plain = self.create_context(experiments, **kwargs)
+        context = cls.__new__(cls)
+        context.__dict__.update(plain.__dict__)
+        return context
+
+    def test_all_read_apis_consult_a_switchback_assignment_override(self):
+        import copy
+        from sdk.context import Context
+
+        class Customized(Context):
+            def get_assignment(self, name, exposed_at=None):
+                self.calls.append(name)
+                result = copy.copy(super().get_assignment(name, exposed_at))
+                result.variant = 1
+                result.variables = {"sb.arm": 99}
+                return result
+
+        for api in ("get_treatment", "peek_treatment", "get_variable_value",
+                    "peek_variable_value"):
+            self.clock.now = ANCHOR + 5
+            context = self.subclass_context(Customized, [switchback()])
+            context.calls = []
+            if "variable" in api:
+                self.assertEqual(99, getattr(context, api)("sb.arm", -1))
+            else:
+                self.assertEqual(1, getattr(context, api)("exp_sb"))
+            self.assertEqual(["exp_sb"], context.calls, api)
+            events = self.published_exposures(context)
+            self.assertEqual([] if api.startswith("peek") else [1],
+                             [e[3] for e in events], api)
+
+    def test_exposed_switchback_calls_a_forwarding_hook_only_once(self):
+        context = self.create_context([switchback()])
+        self.clock.now = ANCHOR + 5
+        queue = context.queue_exposure
+        calls = []
+
+        def hook(assignment):
+            calls.append(assignment)
+            return queue(assignment)
+
+        context.queue_exposure = hook
+        for _ in range(5):
+            context.get_treatment("exp_sb")
+        self.assertEqual(1, len(calls))
+        self.assertEqual(1, len(self.published_exposures(context)))
+
+    def test_a_slot_retired_before_hook_entry_is_not_offered(self):
+        context = self.create_context([switchback()], units={},
+                                      overrides={"exp_sb": 1})
+        self.clock.now = ANCHOR + 5
+        slot = context.get_assignment("exp_sb")
+        context.set_unit(UNIT_TYPE, UID)
+        self.assertTrue(slot.retired)
+        queue = context.queue_exposure
+        calls = []
+
+        def hook(assignment):
+            calls.append(assignment)
+            return queue(assignment)
+
+        context.queue_exposure = hook
+        self.assertFalse(context._expose_at(slot, ANCHOR + 5))
+        self.assertEqual([], calls)
+        self.assertEqual(1, context.get_treatment("exp_sb"))
+        self.assertEqual(1, len(calls))
+        self.assertEqual(1, len(self.published_exposures(context)))
+
+    def test_revalidation_stamp_precedes_rule_callbacks(self):
+        class Rewriting(AudienceMatcher):
+            rewrite = False
+            calls = 0
+
+            def evaluate_parsed_rules(self, *args, **kwargs):
+                self.calls += 1
+                result = super().evaluate_parsed_rules(*args, **kwargs)
+                if self.rewrite:
+                    self.rewrite = False
+                    self.context.set_attribute("tier", "silver")
+                return result
+
+        matcher = Rewriting(DefaultAudienceDeserializer())
+        rules = json.dumps({"rules": [{"type": "assign", "environments": [],
+            "variant": 1, "condition": {"filter": [
+                {"eq": [{"var": "vip"}, {"value": True}]}]}}]})
+        context = self.create_context([switchback(assignmentRules=rules)],
+            attributes={"tier": "gold"}, audience_matcher=matcher)
+        matcher.context = context
+        self.clock.now = ANCHOR + 5
+        context.peek_treatment("exp_sb")
+        context.set_attribute("tier", "gold")
+        matcher.rewrite = True
+        context.get_treatment("exp_sb")
+        slot = context.assignment_cache[("exp_sb", 0)]
+        self.assertLess(slot.attrs_seq, context._attrs_seq)
+        calls = matcher.calls
+        context.peek_treatment("exp_sb")
+        self.assertGreater(matcher.calls, calls)
+
+    def test_intact_handoff_time_is_not_discarded_when_clock_advances(self):
+        from sdk.context import Context
+
+        class Advancing(Context):
+            def get_assignment(self, name, exposed_at=None):
+                result = super().get_assignment(name, exposed_at)
+                self.called = True
+                self.clock.now = ANCHOR + HOUR
+                return result
+
+        context = self.subclass_context(Advancing, [switchback()])
+        context._switchback_names = frozenset()
+        self.clock.now = ANCHOR + HOUR - 1
+        value = context.get_treatment("exp_sb")
+        self.assertTrue(context.called)
+        self.assertEqual(EXPECTED_2_ARMS[0], value)
+        self.assertEqual([(value, ANCHOR + HOUR - 1)],
+                         [(e[3], e[4]) for e in
+                          self.published_exposures(context)])
+
+    def test_nested_variable_handoff_reresolves_when_its_time_is_lost(self):
+        from sdk.context import Context
+
+        class Nested(Context):
+            nest = True
+
+            def get_assignment(self, name, exposed_at=None):
+                result = super().get_assignment(name, exposed_at)
+                if name == "exp_sb" and self.nest:
+                    self.nest = False
+                    self.clock.now = ANCHOR + HOUR
+                    self.peek_treatment("exp_other")
+                return result
+
+        other = switchback(5, "exp_other", variants=[
+            {"name": "A", "config": None}, {"name": "B", "config": None}])
+        context = self.subclass_context(Nested, [switchback(), other])
+        context._switchback_names -= {"exp_sb"}
+        self.clock.now = ANCHOR + HOUR - 1
+        value = context.get_variable_value("sb.arm", -1)
+        self.assertFalse(context.nest)
+        self.assertEqual(EXPECTED_2_ARMS[1], value)
+        self.assertEqual([(value, ANCHOR + HOUR)],
+                         [(e[3], e[4]) for e in
+                          self.published_exposures(context)])
+
+    def test_later_unit_override_handoff_uses_the_walks_reading(self):
+        from sdk.context import Context
+
+        class Later(Context):
+            called = False
+
+            def get_assignment(self, name, exposed_at=None):
+                if name == "exp_b":
+                    self.called = True
+                    self.clock.now = ANCHOR + HOUR
+                return super().get_assignment(name, exposed_at)
+
+        silent = switchback(1, "exp_a", unitType="other_id",
+                            switchbackClusters=clusters("other_id", CLUSTER_PATH))
+        context = self.subclass_context(Later, [silent, switchback(2, "exp_b")])
+        context._switchback_names -= {"exp_b"}
+        self.clock.now = ANCHOR + HOUR - 1
+        value = context.get_variable_value("sb.arm", -1)
+        self.assertTrue(context.called)
+        self.assertEqual(EXPECTED_2_ARMS[0], value)
+        self.assertEqual([(value, ANCHOR + HOUR - 1)],
+                         [(e[3], e[4]) for e in
+                          self.published_exposures(context)])
 
 
 if __name__ == "__main__":

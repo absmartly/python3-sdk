@@ -213,6 +213,7 @@ class _NoSwitchbackRead:
     # context without switchbacks never creates its thread-local.
     __slots__ = ()
     now = None
+    slot = None
 
 
 _NO_SWITCHBACK_READ = _NoSwitchbackRead()
@@ -1408,17 +1409,25 @@ class Context:
         # switchback in one period.
         for experiment in list(experiments):
             name = experiment.data.name
-            if now is None:
-                # Until a switchback is visited, get_assignment routes the
-                # candidate; the first switchback's reading is the walk's.
+            if name in self._switchback_names:
+                if now is None:
+                    now = self.clock.millis()
+                assignment = self._assignment_at(name, None, now)
+            elif now is None:
+                # A refresh may make the name a switchback in between: then
+                # get_assignment's handoff resolved it, and its reading is
+                # the walk's if it is that slot's.
                 assignment = self.get_assignment(name)
                 if assignment.switchback:
-                    now = self._switchback_read.now
-            elif name in self._switchback_names:
-                assignment = self._assignment_at(name, None, now)
+                    now = self._read_time_of(assignment)
+                    if now is None:
+                        now = self.clock.millis()
+                        assignment = self._assignment_at(name, None, now)
             else:
-                # The unit path first; if a refresh turned the name into a
-                # switchback mid-read, the walk's reading still applies.
+                # The unit path first, through an overridden get_assignment
+                # when a subclass has one (its released signature has no
+                # switchback parameters); if a refresh turned the name into
+                # a switchback mid-read, the walk's reading still applies.
                 assignment = self._unit_first_at(name, now)
             # A refresh removed the indexed experiment after the index was
             # read: neither its placeholder (id 0) nor a cached override of it
@@ -1496,11 +1505,15 @@ class Context:
 
     def get_treatment(self, experiment_name: str, exposed_at: int = None):
         self.check_ready(True)
-        # A switchback is handed off by get_assignment, which resolves it at
-        # one clock reading (exposed_at when given, so a historic exposure
-        # lands in the period it names); _expose_at exposes it at that
-        # reading. Each retry reads afresh.
+        if experiment_name in self._switchback_names:
+            return self._switchback_treatment(experiment_name, exposed_at)
+        # A definition a refresh made a switchback in between is handed off
+        # by get_assignment; _expose_at exposes it at the reading that
+        # handoff took for this slot, else resolves it afresh.
         assignment = self.get_assignment(experiment_name, exposed_at=exposed_at)
+        if assignment.switchback and \
+                self._read_time_of(assignment) is None:
+            return self._switchback_treatment(experiment_name, exposed_at)
         if (not assignment.exposed.value or assignment.holdouts_pending) and \
                 not self._expose_at(assignment, None):
             for _ in range(_MAX_EXPOSURE_ATTEMPTS - 1):
@@ -1511,7 +1524,29 @@ class Context:
                     break
         return assignment.variant
 
+    def _switchback_treatment(self, experiment_name, exposed_at):
+        # Each attempt resolves and exposes at one clock reading of its own
+        # (exposed_at when given, so a historic exposure lands in the period
+        # it names), carried by this call rather than per thread, so a
+        # nested read cannot move it.
+        for _ in range(_MAX_EXPOSURE_ATTEMPTS):
+            now = exposed_at if exposed_at is not None else \
+                self.clock.millis()
+            assignment = self._assignment_at(experiment_name, exposed_at, now)
+            if assignment.exposed.value or self._expose_at(assignment, now):
+                break
+        return assignment.variant
+
     def _unit_first_at(self, experiment_name, now):
+        if getattr(self.get_assignment, "__func__", None) is not \
+                Context.get_assignment:
+            # A subclass override is consulted for a unit candidate, as in
+            # 0.4.0; a switchback it hands back is resolved again at the
+            # walk's reading.
+            assignment = self.get_assignment(experiment_name)
+            if not assignment.switchback:
+                return assignment
+            return self._assignment_at(experiment_name, None, now)
         assignment = self._get_unit_assignment(experiment_name, None)
         if assignment is not None:
             return assignment
@@ -1750,6 +1785,7 @@ class Context:
         if read is _NO_SWITCHBACK_READ:
             read = self._make_switchback_read()
         read.now = None
+        read.slot = None
         handed_off = False
         stalled = 0
         index = None
@@ -1775,7 +1811,12 @@ class Context:
                 assignment = self._get_switchback_assignment(
                     experiment_name, exposed_at, now)
                 if assignment is not None:
+                    # The reading travels with the slot it resolved: a
+                    # nested read (a get_assignment override peeking at
+                    # another switchback) replaces both, so a caller that
+                    # finds another slot here knows the reading is not its.
                     read.now = now
+                    read.slot = assignment
                     return assignment
             assignment = self._get_unit_assignment(experiment_name, exposed_at)
             if assignment is not None:
@@ -1797,6 +1838,12 @@ class Context:
         assignment.switchback_silent = True
         assignment.eligible = False
         return assignment
+
+    def _read_time_of(self, assignment):
+        # The reading this thread's last handoff resolved `assignment` at,
+        # or None when a nested read resolved another slot since.
+        read = self._switchback_read
+        return read.now if read.slot is assignment else None
 
     def _make_switchback_read(self):
         # Made once, under the data lock, so two first switchback reads on
@@ -1911,13 +1958,22 @@ class Context:
                 self.data_lock.acquire_read()
                 experiment = self.index.get(experiment_name, None)
                 if experiment is not None and \
-                        fill.id == experiment.data.id and \
-                        0 <= fill.variant < len(experiment.data.variants):
-                    fill.variables = experiment.variables[fill.variant]
-                return fill
+                        experiment.switchback is not None:
+                    # A refresh made the name a switchback after the routing
+                    # check above: the cached unit override (and its
+                    # holdouts) must not be filled, served or exposed.
+                    handoff = True
+                else:
+                    if experiment is not None and \
+                            fill.id == experiment.data.id and \
+                            0 <= fill.variant < \
+                            len(experiment.data.variants):
+                        fill.variables = experiment.variables[fill.variant]
+                    return fill
             finally:
                 self.data_lock.release_read()
                 self.context_lock.release_write()
+            return self._hand_off(experiment_name, exposed_at, _unit_only)
 
         if checked_seq is not None:
             # Attributes or the assignment rules changed since the assignment
@@ -2307,6 +2363,10 @@ class Context:
             return True
         if not revalidate:
             return False
+        # The sequence this check sees: a matcher or rule callback that sets
+        # an attribute meanwhile advances it, and that newer state must not
+        # be recorded as checked.
+        checked_seq = self._attrs_seq
         rule_variant, _ = self._resolve_rule(
             data, unit_type=serving.unit_type)
         if rule_variant != cached.rule_variant:
@@ -2319,7 +2379,7 @@ class Context:
             if mismatch != cached.audience_mismatch:
                 return False
         cached.rule_key = rule_key
-        cached.attrs_seq = self._attrs_seq
+        cached.attrs_seq = checked_seq
         return True
 
     def _resolve_switchback_serving(self, experiment, now):
@@ -2641,7 +2701,7 @@ class Context:
         # override with its one-argument signature.
         if assignment.switchback:
             if resolved_at is None:
-                resolved_at = getattr(self._switchback_read, "now", None)
+                resolved_at = self._read_time_of(assignment)
             return self._expose_switchback(assignment, resolved_at)
         return self._expose(assignment)
 
@@ -2762,10 +2822,22 @@ class Context:
             else self.clock.millis())
         if getattr(self.queue_exposure, "__func__", None) is not \
                 Context.queue_exposure:
+            # Like _expose_through_hook: an override is never handed a slot
+            # set_unit already retired, and is judged by the slot's state,
+            # not its return value. A hook that declines (returns False
+            # without queuing) leaves the served value alone, and one that
+            # queued the view and then returned False is not retried.
+            try:
+                self.event_lock.acquire_write()
+                if assignment.retired:
+                    return False
+            finally:
+                self.event_lock.release_write()
             view = copy.copy(assignment)
             view.exposedAt = exposed_at
             view._origin = assignment
-            return self.queue_exposure(view) is not False
+            self.queue_exposure(view)
+            return assignment.exposed.value or not assignment.retired
         return self._queue_exposure_at(assignment, exposed_at) is not False
 
     def _switchback_exposed_at(self, assignment, now):

@@ -236,6 +236,29 @@ class SwitchbackAttributePathTest(unittest.TestCase):
         self.assertIsNone(resolve("missing/x"))
         self.assertEqual("Lisbon", resolve("items/-0/city"))
 
+    def test_a_step_hash_of_all_ones_is_clamped_to_the_last_slot(self):
+        # u32(stepHash) == 0xffffffff gives prob 1.0, which floor(prob *
+        # (i + 1)) maps one past the end; the clamp keeps j at i. No golden
+        # vector hits it, so the step hash is pinned for one step.
+        from unittest import mock
+        from sdk.internal import switchback_assigner as assigner
+        real = assigner.murmur32.digest
+        calls = []
+
+        def all_ones_first_step(data, seed):
+            if len(data) == 8:
+                calls.append(1)
+                if len(calls) == 1:
+                    return 0xffffffff
+            return real(data, seed)
+
+        with mock.patch.object(assigner.murmur32, "digest",
+                               all_ones_first_step):
+            permutation = assigner.fisher_yates_permutation(3, 12345)
+        self.assertEqual(sorted(permutation), [0, 1, 2])
+        # The first step (i = 2) swapped slot 2 with itself.
+        self.assertEqual(2, permutation[2])
+
     def test_cyclic_or_too_deep_values_have_no_key(self):
         path = SwitchbackAttributePath.parse_supported("geo/city")
 
@@ -258,6 +281,34 @@ class SwitchbackAttributePathTest(unittest.TestCase):
         shared = {"a": "b"}
         self.assertEqual("Porto", path.resolve_attribute(
             {"city": "Porto", "x": shared, "y": shared}))
+
+    def test_shared_children_cannot_make_the_cycle_check_exponential(self):
+        # Each level holds the next one twice: 2^36 routes within the depth
+        # bound. The check gives up after a bounded number of visits, fast.
+        from unittest import mock
+        from sdk.internal import switchback_attribute_path as module
+        path = SwitchbackAttributePath.parse_supported("geo/city")
+        chain = "x"
+        for _ in range(36):
+            chain = [chain, chain]
+        visits = []
+        real = module._acyclic_within_depth
+
+        def counted(*args):
+            visits.append(1)
+            if len(visits) > 10 * module._MAX_VISITS:
+                raise AssertionError("the cycle check is not bounded")
+            return real(*args)
+
+        with mock.patch.object(module, "_acyclic_within_depth", counted):
+            self.assertIsNone(path.resolve_attribute({"city": "Porto",
+                                                      "x": chain}))
+        # Each counted container also checks its (leaf) children once.
+        self.assertLessEqual(len(visits), 3 * module._MAX_VISITS)
+        # Small values with shared children still resolve.
+        shared = {"a": "b"}
+        self.assertEqual("Porto", path.resolve_attribute(
+            {"city": "Porto", "x": [shared] * 50, "y": [[shared] * 50] * 50}))
 
     def test_values_are_read_through_their_published_json_encoding(self):
         path = SwitchbackAttributePath.parse_supported("geo/city")

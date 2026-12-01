@@ -1170,7 +1170,11 @@ class ContextSwitchbackTest(SwitchbackTestCase):
             context._expose_at(slot, ANCHOR + 5)
         self.assertFalse(slot.exposed.value)
 
-    def test_a_rejecting_queue_exposure_hook_sees_the_retrys_reading(self):
+    def test_a_declining_queue_exposure_hook_is_offered_once_per_read(self):
+        # As for unit experiments since 0.4.0: a hook that returns False
+        # without queuing is called once per read and the read keeps its
+        # variant; the next read offers the exposure again, at its own
+        # reading.
         context = self.create_context([switchback()])
         hooked = []
         original = context.queue_exposure
@@ -1184,6 +1188,9 @@ class ContextSwitchbackTest(SwitchbackTestCase):
         context.queue_exposure = queue_exposure
         self.clock.now = ANCHOR + 20
         self.clock.next_read = ANCHOR + 10
+        self.assertEqual(EXPECTED_2_ARMS[0], context.get_treatment("exp_sb"))
+        self.assertEqual([ANCHOR + 10], hooked)
+        self.assertEqual(0, context.get_pending_count())
         self.assertEqual(EXPECTED_2_ARMS[0], context.get_treatment("exp_sb"))
         self.assertEqual([ANCHOR + 10, ANCHOR + 20], hooked)
         self.assert_published(context, exposure(
@@ -2035,9 +2042,9 @@ class JervasionRoundTwoTest(SwitchbackTestCase):
         context.get_variable_value("sb.arm", -1)
         context.peek_variable_value("sb.arm", -1)
         self.assertEqual(["exp_a", "exp_a"], seen)
-        # exp_a is routed by get_assignment's handoff; exp_b, after the
-        # walk's reading, never reaches the switchback route.
-        self.assertEqual([], routed)
+        # exp_a takes the switchback route at the walk's reading; exp_b,
+        # after it, never reaches the switchback route.
+        self.assertEqual(["exp_a", "exp_a"], routed)
 
     def test_mixed_walk_writes_no_read_time_for_unit_candidates(self):
         # After the walk reads the clock at exp_a, the unit candidate exp_b
@@ -2805,10 +2812,6 @@ class NoSwitchbackCostTest(SwitchbackTestCase):
         self.assertEqual(EXPECTED_2_ARMS[0], context.get_treatment("exp_sb"))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class SdkReviewD06faddTest(SwitchbackTestCase):
     """Released contracts the unit-path routing must keep (sdk-review on
     d06fadd)."""
@@ -2852,8 +2855,9 @@ class SdkReviewD06faddTest(SwitchbackTestCase):
     def test_released_get_assignment_override_survives_a_switchback_walk(self):
         # A subclass overriding get_assignment with its released signature
         # (no _unit_only). A variable walk that visits a switchback first
-        # and then a unit candidate must not route through the override's
-        # signature.
+        # and then a unit candidate must not pass the override switchback
+        # parameters, and still consults it for the unit candidate, as in
+        # 0.4.0: its customised variables are what the read returns.
         from sdk.context import Context
 
         class CustomerContext(Context):
@@ -2861,11 +2865,17 @@ class SdkReviewD06faddTest(SwitchbackTestCase):
 
             def get_assignment(self, experiment_name, exposed_at=None):
                 CustomerContext.calls.append(experiment_name)
-                return super().get_assignment(experiment_name, exposed_at)
+                assignment = super().get_assignment(experiment_name,
+                                                    exposed_at)
+                if experiment_name == "exp_unit" and \
+                        assignment.variables is not None:
+                    assignment.variables = dict(assignment.variables,
+                                                **{"sb.arm": 11})
+                return assignment
 
         unit = unit_twin(3, "exp_unit", fullOnVariant=1, variants=[
             {"name": "A", "config": json.dumps({"sb.arm": 10})},
-            {"name": "B", "config": json.dumps({"sb.arm": 11})}])
+            {"name": "B", "config": json.dumps({"sb.arm": 10})}])
         strict = switchback(2, audience=STRICT_GOLD_AUDIENCE,
                             audienceStrict=True)
         self.clock.now = ANCHOR + HOUR + 3
@@ -2875,7 +2885,7 @@ class SdkReviewD06faddTest(SwitchbackTestCase):
         self.assertEqual(11, context.peek_variable_value("sb.arm", -1))
         self.assertEqual(11, context.get_variable_value("sb.arm", -1))
         self.assertEqual(1, context.get_treatment("exp_unit"))
-        self.assertIn("exp_sb", CustomerContext.calls)
+        self.assertIn("exp_unit", CustomerContext.calls)
         self.assert_published(context, exposure(
             3, "exp_unit", 1, ANCHOR + HOUR + 3, full_on=True))
 
@@ -2900,8 +2910,12 @@ class SdkReviewD06faddTest(SwitchbackTestCase):
                       context._switchback_names)
         switchbacks = self.create_context([switchback()])
         switchbacks.get_treatment("exp_sb")
-        self.assertIn("_switchback_read", vars(switchbacks))
         self.assertIn("_switchback_epochs", vars(switchbacks))
+        # A routed switchback read carries its reading per call; only the
+        # handoff of a unit read makes the thread-local.
+        self.assertNotIn("_switchback_read", vars(switchbacks))
+        switchbacks.peek_treatment("exp_sb")
+        self.assertIn("_switchback_read", vars(switchbacks))
 
 
 class SdkReviewFd6bfdaTest(SwitchbackTestCase):
@@ -2982,7 +2996,8 @@ class SdkReviewFd6bfdaTest(SwitchbackTestCase):
 
         context._get_switchback_assignment = never
         self.assertEqual([0], self._read_bounded(context, "exp_sb"))
-        self.assertEqual(3, len(calls))
+        # One direct lookup by get_treatment, then three handoffs.
+        self.assertEqual(4, len(calls))
         self.assertEqual(0, context.get_pending_count())
         errors = [data for kind, data in self.logger.events
                   if kind == EventType.ERROR]
@@ -3053,3 +3068,199 @@ class SdkReviewFd6bfdaTest(SwitchbackTestCase):
         self.assertEqual([11], result)
         self.assertEqual(["exp_unit"], [e[1] for e in
                                         self.published_exposures(context)])
+
+
+class JervasionRound7Test(SwitchbackTestCase):
+    """Jervasion round 7 and CodeRabbit on 586312b."""
+
+    def test_override_fill_never_serves_a_unit_slot_for_a_switchback(self):
+        # A unit override cached for a variant the experiment lacks; a
+        # refresh adds the variant, and another installs a same-name,
+        # same-id switchback as the fill takes its write lock. The read
+        # must resolve the switchback: no unit holdout, one exposure.
+        two_arms = unit_twin(1, "exp_sb", holdoutIds=[11], variants=[
+            {"name": "A", "config": json.dumps({"sb.arm": 0})}],
+            split=[1.0])
+        three = unit_twin(1, "exp_sb", holdoutIds=[11], variants=[
+            {"name": "A", "config": json.dumps({"sb.arm": 0})},
+            {"name": "B", "config": json.dumps({"sb.arm": 1})}])
+        holdouts = [sb_holdout([0.1, 0.9])]
+        context = self.create_context([two_arms], holdouts=holdouts,
+                                      overrides={"exp_sb": 1})
+        self.clock.now = ANCHOR + 5
+        context.peek_treatment("exp_sb")
+        self.refresh_to(context, three, holdouts=holdouts)
+        lock = context.context_lock
+        acquire_write = lock.acquire_write
+        done = []
+
+        def install_switchback():
+            if not done:
+                done.append(1)
+                self.refresh_to(context, switchback(holdoutIds=[11]),
+                                holdouts=holdouts)
+            acquire_write()
+
+        lock.acquire_write = install_switchback
+        first = context.get_treatment("exp_sb")
+        lock.acquire_write = acquire_write
+        self.assertEqual([1], done)
+        self.assertEqual(1, first)
+        self.assertEqual(1, context.get_treatment("exp_sb"))
+        self.assertEqual(["exp_sb"], [e[1] for e in
+                                      self.published_exposures(context)])
+
+    def test_a_declining_hook_keeps_the_switchback_variable_value(self):
+        # A queue_exposure override returning False without queuing is a
+        # telemetry decision: the variable read still returns the value.
+        context = self.create_context([switchback()])
+        self.clock.now = ANCHOR + 5
+        calls = []
+
+        def decline(assignment):
+            calls.append(assignment.name)
+            return False
+
+        context.queue_exposure = decline
+        expected = context.peek_variable_value("sb.arm", -1)
+        self.assertNotEqual(-1, expected)
+        self.assertEqual(expected, context.get_variable_value("sb.arm", -1))
+        self.assertEqual(expected, context.get_treatment("exp_sb"))
+        self.assertEqual(["exp_sb", "exp_sb"], calls)
+
+    def test_a_hook_that_queues_then_returns_false_is_not_retried(self):
+        # The hook forwards to the built-in queue, then returns False; the
+        # clock crosses a period boundary inside it. The read keeps its
+        # period-0 arm and queues one exposure.
+        context = self.create_context([switchback()])
+        original = context.queue_exposure
+        calls = []
+
+        def forward_then_false(assignment):
+            calls.append(assignment.exposedAt)
+            original(assignment)
+            self.clock.now = ANCHOR + HOUR
+            return False
+
+        context.queue_exposure = forward_then_false
+        self.clock.now = ANCHOR + HOUR - 1
+        self.assertEqual(EXPECTED_2_ARMS[0], context.get_treatment("exp_sb"))
+        self.assertEqual([ANCHOR + HOUR - 1], calls)
+        self.assert_published(context, exposure(
+            1, "exp_sb", EXPECTED_2_ARMS[0], ANCHOR + HOUR - 1))
+
+    def test_a_nested_read_cannot_move_the_outer_exposure_period(self):
+        # A released get_assignment override that, for the outer
+        # switchback, peeks another switchback after the period boundary
+        # and returns the outer slot. Both read APIs carry their reading
+        # per call, so they expose the outer arm in the outer read's
+        # period.
+        from sdk.context import Context
+
+        class Nested(Context):
+            def get_assignment(self, experiment_name, exposed_at=None):
+                assignment = super().get_assignment(experiment_name,
+                                                    exposed_at)
+                if experiment_name == "exp_sb" and self.nest:
+                    self.nest = False
+                    self.clock.now = ANCHOR + HOUR
+                    self.peek_treatment("exp_other")
+                return assignment
+
+        for api in ("get_treatment", "get_variable_value"):
+            self.client.published.clear()
+            plain = self.create_context([switchback(),
+                                         switchback(2, "exp_other",
+                                                    variants=[
+                                                        {"name": "A",
+                                                         "config": None},
+                                                        {"name": "B",
+                                                         "config": None}])])
+            context = Nested.__new__(Nested)
+            context.__dict__.update(plain.__dict__)
+            context.nest = True
+            self.clock.now = ANCHOR + HOUR - 1
+            if api == "get_treatment":
+                value = context.get_treatment("exp_sb")
+            else:
+                value = context.get_variable_value("sb.arm", -1)
+            self.assertEqual(EXPECTED_2_ARMS[0], value, api)
+            stamps = [(e[1], e[4]) for e in self.published_exposures(context)
+                      if e[1] == "exp_sb"]
+            self.assertEqual([("exp_sb", ANCHOR + HOUR - 1)], stamps, api)
+
+    def test_a_nested_read_cannot_move_a_handed_off_exposure(self):
+        # get_treatment on a unit name that a refresh turns into a
+        # switchback: get_assignment hands it off at HOUR-1. A released
+        # override then peeks another switchback after the boundary, which
+        # replaces this thread's handoff reading, and returns the handed-off
+        # slot. The read must not take that later reading: it resolves the
+        # experiment afresh and exposes in one period.
+        from sdk.context import Context
+        other = switchback(2, "exp_other", variants=[
+            {"name": "A", "config": None}, {"name": "B", "config": None}])
+
+        class Nested(Context):
+            nest = False
+
+            def get_assignment(self, experiment_name, exposed_at=None):
+                assignment = super().get_assignment(experiment_name,
+                                                    exposed_at)
+                if experiment_name == "exp_sb" and self.nest:
+                    self.nest = False
+                    self.clock.now = ANCHOR + HOUR
+                    self.peek_treatment("exp_other")
+                return assignment
+
+        plain = self.create_context([unit_twin(1, "exp_sb"), other])
+        context = Nested.__new__(Nested)
+        context.__dict__.update(plain.__dict__)
+        self.clock.now = ANCHOR + HOUR - 1
+        context.peek_treatment("exp_other")
+        self.refresh_to(context, switchback(), other)
+        context._switchback_names = context._switchback_names - {"exp_sb"}
+        context.nest = True
+        value = context.get_treatment("exp_sb")
+        stamps = [(e[3], e[4]) for e in self.published_exposures(context)
+                  if e[1] == "exp_sb"]
+        self.assertEqual(1, len(stamps))
+        variant, exposed_at = stamps[0]
+        self.assertEqual(value, variant)
+        period = (exposed_at - ANCHOR) // HOUR
+        self.assertEqual(EXPECTED_2_ARMS[period], variant)
+
+    def test_revalidation_records_only_the_attribute_state_it_checked(self):
+        # The audience matcher, checking tier=gold, sets tier=silver before
+        # returning gold's result. The slot must not be recorded as checked
+        # against silver: the next exposing read re-checks and moves the
+        # unit out of the strict audience.
+        from sdk.audience_matcher import AudienceMatcher as Matcher
+
+        class Rewriting(Matcher):
+            context = None
+            rewrite = False
+
+            def evaluate(self, audience, attributes):
+                result = super().evaluate(audience, attributes)
+                if self.rewrite:
+                    self.rewrite = False
+                    self.context.set_attribute("tier", "silver")
+                return result
+
+        matcher = Rewriting(DefaultAudienceDeserializer())
+        context = self.create_context(
+            [switchback(audience=STRICT_GOLD_AUDIENCE, audienceStrict=True)],
+            attributes={"tier": "gold"}, audience_matcher=matcher)
+        matcher.context = context
+        self.clock.now = ANCHOR + 5
+        self.assertEqual(EXPECTED_2_ARMS[0], context.peek_treatment("exp_sb"))
+        context.set_attribute("tier", "gold")
+        matcher.rewrite = True
+        self.assertEqual(EXPECTED_2_ARMS[0], context.get_treatment("exp_sb"))
+        slot = context.assignment_cache[("exp_sb", 0)]
+        self.assertLess(slot.attrs_seq, context._attrs_seq)
+        self.assertEqual(0, context.peek_treatment("exp_sb"))
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -7,6 +7,11 @@ import jsons
 logger = logging.getLogger(__name__)
 
 _MAX_DEPTH = 64
+# Containers the cycle check visits before it gives up: a value whose
+# containers share children can have exponentially many routes within the
+# depth limit, so the visit count is bounded too. Far above any attribute a
+# cluster could reasonably come from.
+_MAX_VISITS = 100_000
 _INT32_MIN = -(1 << 31)
 _INT32_MAX = (1 << 31) - 1
 
@@ -68,10 +73,12 @@ class SwitchbackAttributePath:
             decoded = root_value
         else:
             try:
-                if not _acyclic_within_depth(root_value, set(), 0):
+                if not _acyclic_within_depth(root_value, set(), 0,
+                                             [_MAX_VISITS]):
                     logger.warning(
-                        "Switchback cluster attribute '%s' is cyclic or "
-                        "nested deeper than %d", self.root_key(), _MAX_DEPTH)
+                        "Switchback cluster attribute '%s' is cyclic, "
+                        "nested deeper than %d or larger than %d containers",
+                        self.root_key(), _MAX_DEPTH, _MAX_VISITS)
                     return None
                 decoded = json.loads(jsons.dumps(root_value,
                                                  strip_nulls=True))
@@ -132,20 +139,22 @@ def _step(current, key, index):
     return None
 
 
-def _acyclic_within_depth(value, path, depth):
+def _acyclic_within_depth(value, path, depth, budget):
     # `path` holds the containers on the current branch only, so a value
-    # shared by two siblings is not a cycle.
+    # shared by two siblings is not a cycle. `budget` holds the container
+    # visits left.
     if isinstance(value, Mapping):
         children = value.values()
     elif isinstance(value, (list, tuple, set, frozenset)):
         children = value
     else:
         return True
-    if depth >= _MAX_DEPTH or id(value) in path:
+    budget[0] -= 1
+    if budget[0] < 0 or depth >= _MAX_DEPTH or id(value) in path:
         return False
     path.add(id(value))
     for child in children:
-        if not _acyclic_within_depth(child, path, depth + 1):
+        if not _acyclic_within_depth(child, path, depth + 1, budget):
             return False
     path.discard(id(value))
     return True

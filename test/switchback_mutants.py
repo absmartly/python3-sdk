@@ -171,9 +171,11 @@ MUTANTS = [
      "                switchbacks.append(experiment_variables)\n"
      "            if holdouts_by_id:"),
     # Precedence and exposure recording.
+    # The schedule guard moved below traffic, intact: a pre-anchor traffic
+    # hit is still silent, only a pre-anchor traffic miss is recorded.
     ("pre-anchor-check-after-traffic", CONTEXT,
-     "        if period is None:\n            # Before the anchor",
-     "        if period is None and False:\n            # Before the anchor"),
+     "        if period is None:\n            # Before the anchor or with an unservable schedule there is no\n            # draw: control, and nothing is recorded (the Java SDK's choice;\n            # the Collector would record it). This precedes traffic, so a\n            # traffic miss before the anchor is silent too.\n            assignment.eligible = False\n            assignment.switchback_silent = True\n            return\n\n        unit_hash = self.get_unit_hash(unit_type, serving.uid)\n        assigner = self.get_variant_assigner(unit_type, unit_hash)\n        if assigner.assign(data.trafficSplit, data.trafficSeedHi,\n                           data.trafficSeedLo) != 1:\n            # A traffic miss on an eligible cluster is recorded, as for a\n            # unit experiment.\n            assignment.eligible = False\n            return\n",
+     '        unit_hash = self.get_unit_hash(unit_type, serving.uid)\n        assigner = self.get_variant_assigner(unit_type, unit_hash)\n        if assigner.assign(data.trafficSplit, data.trafficSeedHi,\n                           data.trafficSeedLo) != 1:\n            assignment.eligible = False\n            return\n        if period is None:\n            assignment.eligible = False\n            assignment.switchback_silent = True\n            return\n'),
     ("custom-before-traffic", CONTEXT,
      "        unit_hash = self.get_unit_hash(unit_type, serving.uid)\n",
      "        if custom is not None:\n           "
@@ -599,9 +601,29 @@ MUTANTS = [
     ("allow-list-integer-unnormalized", SERVING,
      "            text = switchback_cluster_keys.normalize(value)\n",
      "            text = repr(float(value))\n"),
+    # Review round 7.
+    ("fill-ignores-a-switchback", CONTEXT,
+     "                if experiment is not None and \\\n"
+     "                        experiment.switchback is not None:\n"
+     "                    # A refresh made the name a switchback after the routing\n",
+     "                if False:\n"
+     "                    # A refresh made the name a switchback after the routing\n"),
+    ("hook-decline-is-retirement", CONTEXT,
+     "            self.queue_exposure(view)\n"
+     "            return assignment.exposed.value or not assignment.retired\n",
+     "            return self.queue_exposure(view) is not False\n"),
+    ("read-time-ignores-its-slot", CONTEXT,
+     "        return read.now if read.slot is assignment else None\n",
+     "        return read.now\n"),
+    ("revalidation-records-the-newer-sequence", CONTEXT,
+     "        cached.attrs_seq = checked_seq\n",
+     "        cached.attrs_seq = self._attrs_seq\n"),
+    ("cycle-check-unbounded-visits", PATH,
+     "    budget[0] -= 1\n",
+     "    pass\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
-     "        j = math.floor(prob * i)"),
+     "        j = math.floor(prob * (i + 1))"),
     ("assigner-lone-surrogate-replaced", ASSIGNER,
      '            .encode("utf-8", "surrogatepass")',
      '            .encode("utf-8", "replace")'),
@@ -619,6 +641,19 @@ def main(selected):
         work = pathlib.Path(tmp) / "repo"
         shutil.copytree(REPO, work, ignore=shutil.ignore_patterns(
             ".git", "__pycache__", "venv*", ".venv", "build", "dist"))
+        # The unmutated copy must pass first: a missing dependency or a hang
+        # would otherwise report every mutant as killed.
+        try:
+            baseline = subprocess.run(
+                [sys.executable, "-m", "unittest", *TESTS], cwd=work,
+                capture_output=True, text=True, timeout=600)
+        except subprocess.TimeoutExpired:
+            print("baseline: the unmutated tests timed out")
+            return 3
+        if baseline.returncode != 0:
+            print("baseline: the unmutated tests fail\n" +
+                  baseline.stderr[-4000:])
+            return 3
         for name, rel, old, new in MUTANTS:
             if selected and name not in selected:
                 continue

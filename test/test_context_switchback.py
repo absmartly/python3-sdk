@@ -3627,6 +3627,27 @@ class Review28ef43aTest(SwitchbackTestCase):
             self.assertEqual(1, len(published), change)
             self.assertEqual(ANCHOR + 6, published[0][4], change)
 
+    def test_peeks_and_variable_reads_call_an_override_with_the_name(self):
+        # 0.4.0's variable walk and peek_treatment called get_assignment
+        # with the name alone, so an override taking only the name worked
+        # with them; it must on a switchback too.
+        from sdk.context import Context
+
+        class NameOnly(Context):
+            def get_assignment(self, name):
+                self.calls.append(name)
+                return super().get_assignment(name)
+
+        for api, args in (("peek_variable_value", ("sb.arm", -1)),
+                          ("get_variable_value", ("sb.arm", -1)),
+                          ("peek_treatment", ("exp_sb",))):
+            self.clock.now = ANCHOR + 5
+            context = self.subclass_context(NameOnly, [switchback()])
+            context.calls = []
+            self.assertEqual(EXPECTED_2_ARMS[0],
+                             getattr(context, api)(*args), api)
+            self.assertEqual(["exp_sb"], context.calls, api)
+
     def test_a_float_exposed_at_is_floored_into_its_period(self):
         context = self.create_context([switchback()])
         self.assertEqual(EXPECTED_2_ARMS[0], context.get_treatment(

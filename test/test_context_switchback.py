@@ -3513,5 +3513,72 @@ class Review86c9a79Test(SwitchbackTestCase):
                           self.published_exposures(context)])
 
 
+class ReviewA158ab9Test(SwitchbackTestCase):
+    def subclass_context(self, cls, experiments, **kwargs):
+        plain = self.create_context(experiments, **kwargs)
+        context = cls.__new__(cls)
+        context.__dict__.update(plain.__dict__)
+        return context
+
+    def test_keyword_compatible_overrides_keep_the_released_convention(self):
+        # 0.4.0 called get_assignment(name) in variable walks and
+        # get_assignment(name, exposed_at=...) in treatment reads, so an
+        # override taking exposed_at keyword-only, or **kwargs, worked
+        # through every read API. It must on a switchback too.
+        from sdk.context import Context
+
+        class KeywordOnly(Context):
+            def get_assignment(self, name, *, exposed_at=None):
+                self.calls.append((name, exposed_at))
+                return super().get_assignment(name, exposed_at=exposed_at)
+
+        class Kwargs(Context):
+            def get_assignment(self, name, **kwargs):
+                self.calls.append((name, kwargs.get("exposed_at")))
+                return super().get_assignment(name, **kwargs)
+
+        for cls in (KeywordOnly, Kwargs):
+            for api in ("get_treatment", "peek_treatment",
+                        "get_variable_value", "peek_variable_value"):
+                self.clock.now = ANCHOR + 5
+                context = self.subclass_context(cls, [switchback()])
+                context.calls = []
+                if "variable" in api:
+                    value = getattr(context, api)("sb.arm", -1)
+                else:
+                    value = getattr(context, api)("exp_sb")
+                self.assertEqual(EXPECTED_2_ARMS[0], value, (cls, api))
+                self.assertEqual([("exp_sb", None)], context.calls,
+                                 (cls, api))
+            context = self.subclass_context(cls, [switchback()])
+            context.calls = []
+            context.get_treatment("exp_sb", exposed_at=ANCHOR + 7)
+            self.assertEqual([("exp_sb", ANCHOR + 7)], context.calls, cls)
+
+    def test_warm_switchback_reads_never_reparse_the_definition(self):
+        # The installed definition (paths, allow-list, identity) is parsed
+        # once per payload; warm reads of a cached period slot parse none.
+        from unittest import mock
+        from sdk import context as context_module
+        context = self.create_context([switchback()])
+        self.clock.now = ANCHOR + 5
+        context.get_treatment("exp_sb")
+        installed = context_module._Switchback.installed
+        calls = []
+
+        def counted(experiment):
+            calls.append(experiment)
+            return installed(experiment)
+
+        with mock.patch.object(context_module._Switchback, "installed",
+                               counted):
+            for _ in range(10):
+                context.get_treatment("exp_sb")
+                context.peek_treatment("exp_sb")
+                context.get_variable_value("sb.arm", -1)
+                context.peek_variable_value("sb.arm", -1)
+        self.assertEqual([], calls)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -648,6 +648,20 @@ MUTANTS = [
     ('retired-slot-offered-to-hook', CONTEXT,
      '                self.event_lock.acquire_write()\n                if assignment.retired:\n                    return False\n            finally:\n                self.event_lock.release_write()\n            view = copy.copy(assignment)',
      '                self.event_lock.acquire_write()\n            finally:\n                self.event_lock.release_write()\n            view = copy.copy(assignment)'),
+    ("override-gets-positional-exposed-at", CONTEXT,
+     "            if exposed_at is None:\n"
+     "                return self.get_assignment(experiment_name)\n"
+     "            return self.get_assignment(experiment_name,\n"
+     "                                       exposed_at=exposed_at)\n",
+     "            return self.get_assignment(experiment_name, exposed_at)\n"),
+    ("cached-slot-reparses-definition", CONTEXT,
+     "        if not cached.switchback or cached.switchback_generation != \\\n"
+     "                experiment.switchback.generation:\n"
+     "            return False\n",
+     "        _Switchback.installed(experiment.data)\n"
+     "        if not cached.switchback or cached.switchback_generation != \\\n"
+     "                experiment.switchback.generation:\n"
+     "            return False\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

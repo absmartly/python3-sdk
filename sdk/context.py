@@ -1572,7 +1572,13 @@ class Context:
         previous = getattr(read, "scope", None)
         read.scope = (experiment_name, now)
         try:
-            return self.get_assignment(experiment_name, exposed_at)
+            # The released calling convention: the name alone, and
+            # exposed_at only as a keyword when given, so an override with a
+            # keyword-only or **kwargs signature keeps working.
+            if exposed_at is None:
+                return self.get_assignment(experiment_name)
+            return self.get_assignment(experiment_name,
+                                       exposed_at=exposed_at)
         finally:
             read.scope = previous
 

@@ -3038,14 +3038,16 @@ class SdkReviewFd6bfdaTest(SwitchbackTestCase):
         calls = []
 
         def refresh_once_then_never(name, at, now):
+            # get_treatment's own lookup is call 1; the handoff loop's
+            # first lookup (call 2) refreshes once.
             calls.append(name)
-            if len(calls) == 1:
+            if len(calls) == 2:
                 self.refresh_to(context, switchback())
             return None
 
         context._get_switchback_assignment = refresh_once_then_never
         self.assertEqual([0], self._read_bounded(context, "exp_sb"))
-        self.assertLessEqual(len(calls), 5)
+        self.assertLessEqual(len(calls), 6)
         self.assertEqual(1, len([data for kind, data in self.logger.events
                                  if kind == EventType.ERROR]))
 
@@ -3228,6 +3230,79 @@ class JervasionRound7Test(SwitchbackTestCase):
         self.assertEqual(value, variant)
         period = (exposed_at - ANCHOR) // HOUR
         self.assertEqual(EXPECTED_2_ARMS[period], variant)
+
+    def test_a_handed_off_historic_read_at_zero_keeps_period_zero(self):
+        # A unit name a refresh turns into a switchback anchored at 0: the
+        # historic get_treatment(exposed_at=0) is handed off by the unit
+        # path and must resolve and expose at 0, not at the clock.
+        self.clock.now = 0
+        context = self.create_context([unit_twin(1, "exp_sb")])
+        self.refresh_to(context, switchback(switchbackStartAt=0))
+        context._switchback_names = frozenset()
+        self.clock.now = HOUR
+        self.assertEqual(EXPECTED_2_ARMS[0],
+                         context.get_treatment("exp_sb", exposed_at=0))
+        self.assert_published(context, exposure(
+            1, "exp_sb", EXPECTED_2_ARMS[0], 0))
+
+    def test_the_unit_body_never_returns_an_exposed_switchback_slot(self):
+        # A unit read already past its routing check meets an exposed,
+        # overridden switchback slot left under the bare name by a refresh
+        # that has since restored the unit definition. The unit body must
+        # hand it off (which drops the stale epoch), never return it.
+        silent = switchback(1, "exp_a", unitType="other_id",
+                            switchbackClusters=clusters("other_id",
+                                                        CLUSTER_PATH))
+        sb = switchback(2, "exp_b", switchbackStartAt=ANCHOR + HOUR)
+        unit = unit_twin(2, "exp_b", variants=[
+            {"name": "A", "config": json.dumps({"sb.arm": "unit A"})},
+            {"name": "B", "config": json.dumps({"sb.arm": "unit B"})}])
+        context = self.create_context([silent, unit], overrides={"exp_b": 1})
+        self.clock.now = ANCHOR + 5
+        self.refresh_to(context, silent, sb)
+        context.get_treatment("exp_b")
+        slot = context.assignment_cache["exp_b"]
+        self.assertTrue(slot.switchback and slot.exposed.value)
+        self.refresh_to(context, silent, unit)
+        # The route still names exp_b while its epoch is cached; read the
+        # unit body directly, as a read racing that route would.
+        assignment = context.get_assignment("exp_b", _unit_only=True)
+        self.assertIsNone(assignment)
+        self.assertIs(slot, context.assignment_cache["exp_b"])
+        resolved = context.get_assignment("exp_b")
+        self.assertFalse(resolved.switchback)
+        self.assertEqual({"sb.arm": "unit B"}, resolved.variables)
+
+    def test_a_peek_walk_keeps_a_handoffs_reading_for_later_switchbacks(self):
+        # exp_a, the first candidate, is a unit experiment that a refresh
+        # turns into a switchback during its get_assignment: the handoff
+        # resolves it at HOUR-1. exp_b, a later switchback candidate, must
+        # resolve at that same reading in a peek as in a get, though the
+        # clock has crossed the boundary.
+        silent_a = switchback(1, "exp_a", unitType="other_id",
+                              switchbackClusters=clusters("other_id",
+                                                          CLUSTER_PATH))
+        for api in ("peek_variable_value", "get_variable_value"):
+            context = self.create_context([unit_twin(1, "exp_a"),
+                                           switchback(2, "exp_b")])
+            lock = context.context_lock
+            acquire = lock.acquire_read
+            done = []
+
+            def refresh_on_first_unit_lock():
+                if not done:
+                    done.append(1)
+                    self.refresh_to(context, silent_a, switchback(2, "exp_b"))
+                acquire()
+
+            lock.acquire_read = refresh_on_first_unit_lock
+            readings = iter([ANCHOR + HOUR - 1])
+            self.clock.millis = lambda: next(readings, ANCHOR + HOUR)
+            value = getattr(context, api)("sb.arm", -1)
+            del self.clock.millis
+            lock.acquire_read = acquire
+            self.assertEqual([1], done, api)
+            self.assertEqual(EXPECTED_2_ARMS[0], value, api)
 
     def test_revalidation_records_only_the_attribute_state_it_checked(self):
         # The audience matcher, checking tier=gold, sets tier=silver before

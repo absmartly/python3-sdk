@@ -317,10 +317,9 @@ MUTANTS = [
      "        self.retired: bool = False\n",
      "        self.retired: bool = False\n"
      "        self.switchback_silent = False\n"),
-    ("revalidation-not-recorded", CONTEXT,
-     "        cached.rule_key = rule_key\n        cached.attrs_seq = "
-     "self._attrs_seq\n        return True",
-     "        return True"),
+    ('revalidation-not-recorded', CONTEXT,
+     '        cached.rule_key = rule_key\n        cached.attrs_seq = checked_seq\n        return True',
+     '        return True'),
     ("rule-won-audience-rechecked", CONTEXT,
      "        if not cached.rule_override and data.audience is"
      " not None and \\\n"
@@ -359,6 +358,9 @@ MUTANTS = [
      '                if (experiment is not None and\n                        experiment.switchback is not None) or \\\n                        assignment.switchback:',
      '                if assignment.switchback:'),
     ('zero-time-is-absent', CONTEXT,
+     '            now = exposed_at if exposed_at is not None else \\\n                self.clock.millis()\n            assignment = self._assignment_at(experiment_name, exposed_at, now)\n',
+     '            now = exposed_at if exposed_at else \\\n                self.clock.millis()\n            assignment = self._assignment_at(experiment_name, exposed_at, now)\n'),
+    ('handoff-zero-time-is-absent', CONTEXT,
      '                if now is None:\n                    now = exposed_at if exposed_at is not None else \\\n                        self.clock.millis()\n',
      '                if now is None:\n                    now = exposed_at if exposed_at else \\\n                        self.clock.millis()\n'),
     ("resolved-zero-is-absent", CONTEXT,
@@ -401,11 +403,11 @@ MUTANTS = [
      "        try:\n            return str(int(value))\n"
      "        except ZeroDivisionError:"),
     ('variable-walk-clock-for-every-key', CONTEXT,
-     '            if now is None:\n                # Until a switchback is visited',
-     '            if now is None and self._switchback_names:\n                now = self.clock.millis()\n            if now is None:\n                # Until a switchback is visited'),
+     '            elif now is None:\n                # A refresh may make the name a switchback in between',
+     '            elif now is None and self._switchback_names:\n                now = self.clock.millis()\n                assignment = self._unit_first_at(name, now)\n            elif now is None:\n                # A refresh may make the name a switchback in between'),
     ('walk-handoff-only-when-exposing', CONTEXT,
-     '                if assignment.switchback:\n                    now = self._switchback_read.now',
-     '                if assignment.switchback and expose:\n                    now = self._switchback_read.now'),
+     '                if assignment.switchback:\n                    now = self._read_time_of(assignment)',
+     '                if assignment.switchback and expose:\n                    now = self._read_time_of(assignment)'),
     ("treatment-retry-exposes-without-time", CONTEXT,
      "                if assignment.exposed.value or \\\n"
      "                        self._expose_at(assignment, None):\n"
@@ -500,15 +502,13 @@ MUTANTS = [
      '        if not _unit_only and experiment_name in self._switchback_names:\n            return self._get_assignment_at(',
      '        if not _unit_only:\n            return self._get_assignment_at('),
     ('variable-walk-reads-per-experiment', CONTEXT,
-     '            elif name in self._switchback_names:\n                assignment = self._assignment_at(name, None, now)',
-     '            elif name in self._switchback_names:\n                now = self.clock.millis()\n                assignment = self._assignment_at(name, None, now)'),
+     '            if name in self._switchback_names:\n                if now is None:\n                    now = self.clock.millis()\n                assignment = self._assignment_at(name, None, now)',
+     '            if name in self._switchback_names:\n                now = self.clock.millis()\n                assignment = self._assignment_at(name, None, now)'),
     ("hook-view-loses-retirement", CONTEXT,
      "            view._origin = assignment\n", ""),
-    ("expose-at-ignores-handoff-time", CONTEXT,
-     "            if resolved_at is None:\n"
-     "                resolved_at = getattr(self._switchback_read, \"now\", "
-     "None)\n",
-     ""),
+    ('expose-at-ignores-handoff-time', CONTEXT,
+     '            if resolved_at is None:\n                resolved_at = self._read_time_of(assignment)\n',
+     ''),
     ("attribute-first-wins", CONTEXT,
      "                    (selected is None or set_at >= selected.setAt):",
      "                    (selected is None):"),

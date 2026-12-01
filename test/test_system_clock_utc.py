@@ -47,30 +47,30 @@ class SystemClockUTCTest(unittest.TestCase):
                                  cwd=ROOT, capture_output=True, text=True,
                                  check=True).stdout.split()
             before, value, after, offset = (int(v) for v in out)
-            if zone != "UTC":
-                self.assertNotEqual(0, offset, zone)
+            if zone != "UTC" and offset == 0:
+                # No tzdata on this host: the zone fell back to UTC, so
+                # this case cannot show an offset bug.
+                self.skipTest("no time zone data for %s" % zone)
             self.assertLessEqual(before, value, zone)
             self.assertLessEqual(value, after, zone)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
-# A context made through ABsmartly.create_context_with (which uses
-# SystemClockUTC) publishes one event; prints every timestamp it carries and
-# the true epoch range around the calls.
+# A context made through ABsmartly.create_context or create_context_with
+# (FACTORY; both use SystemClockUTC) publishes one event; prints every
+# timestamp it carries and the true epoch range around the calls.
 EVENT_PROBE = '''
-import json, time
+import json, os, time
 from concurrent.futures import Future
 from sdk.absmartly import ABsmartly
 from sdk.absmartly_config import ABsmartlyConfig
 from sdk.context_config import ContextConfig
+from sdk.context_data_provider import ContextDataProvider
 from sdk.context_publisher import ContextPublisher
 from sdk.json.context_data import ContextData
 from sdk.json.experiment import Experiment
 from test.holdout_fixtures import FakeClient
 
+FACTORY = os.environ["FACTORY"]
 published = []
 
 
@@ -97,8 +97,23 @@ context_config = ContextConfig()
 context_config.units = {"session_id": "u1"}
 context_config.publish_delay = -1
 context_config.refresh_interval = 0
+
+
+
+class Provider(ContextDataProvider):
+    def get_context_data(self):
+        future = Future()
+        future.set_result(data)
+        return future
+
+
+config.context_data_provider = Provider()
 before = time.time_ns() // 1_000_000
-context = ABsmartly(config).create_context_with(context_config, data)
+if FACTORY == "create_context":
+    context = ABsmartly(config).create_context(context_config)
+    context.wait_until_ready()
+else:
+    context = ABsmartly(config).create_context_with(context_config, data)
 context.set_attribute("tier", "gold")
 context.get_treatment("exp")
 context.track("goal", {"amount": 1})
@@ -116,15 +131,25 @@ print(json.dumps({"before": before, "after": after,
 class EventTimestampTimeZoneTest(unittest.TestCase):
     @unittest.skipUnless(hasattr(time, "tzset"), "needs TZ support")
     def test_event_timestamps_are_utc_epoch_ms_outside_utc(self):
+        # Through both factories: create_context (the fetch path most
+        # customers use) and create_context_with.
         import json
-        env = dict(os.environ, TZ="America/New_York", PYTHONPATH=ROOT)
-        out = subprocess.run([sys.executable, "-c", EVENT_PROBE], env=env,
-                             cwd=ROOT, capture_output=True, text=True,
-                             check=True).stdout
-        stamps = json.loads(out.strip().splitlines()[-1])
-        values = [stamps["publishedAt"]] + stamps["exposedAt"] + \
-            stamps["achievedAt"] + stamps["setAt"]
-        self.assertEqual(4, len(values), stamps)
-        for value in values:
-            self.assertLessEqual(stamps["before"], value, stamps)
-            self.assertLessEqual(value, stamps["after"], stamps)
+        for factory in ("create_context", "create_context_with"):
+            env = dict(os.environ, TZ="America/New_York", PYTHONPATH=ROOT,
+                       FACTORY=factory)
+            out = subprocess.run([sys.executable, "-c", EVENT_PROBE],
+                                 env=env, cwd=ROOT, capture_output=True,
+                                 text=True, check=True).stdout
+            stamps = json.loads(out.strip().splitlines()[-1])
+            values = [stamps["publishedAt"]] + stamps["exposedAt"] + \
+                stamps["achievedAt"] + stamps["setAt"]
+            self.assertEqual(4, len(values), (factory, stamps))
+            for value in values:
+                self.assertLessEqual(stamps["before"], value,
+                                     (factory, stamps))
+                self.assertLessEqual(value, stamps["after"],
+                                     (factory, stamps))
+
+
+if __name__ == "__main__":
+    unittest.main()

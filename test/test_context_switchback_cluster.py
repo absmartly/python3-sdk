@@ -742,7 +742,12 @@ class ContextSwitchbackClusterRuleTest(ClusterTestCase):
                 [sbc(switchbackClusterValues=values)])
             self.assertEqual(eligible, assignment["eligible"], values)
         # Dropped, not rendered as text: no attribute equals such an entry.
+        # Bool and float entries are kept as the branch had them (the owner
+        # decision covered integers only); Java renders them as text
+        # ("true", "1.5"), an open question for the coordinator.
         for value, values in (("None", [None]), ("True", [True]),
+                              ("true", [True]), ("1.5", [1.5]),
+                              ("3.0", [3.0]), ("3", [3.0]),
                               ("{}", [{}]), ("[]", [[]])):
             self.assertFalse(self.serve(
                 {"session_store": value}, {SESSION: "x1"},

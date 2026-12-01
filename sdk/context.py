@@ -1746,8 +1746,13 @@ class Context:
         if read is _NO_SWITCHBACK_READ:
             read = self._make_switchback_read()
         read.now = None
+        handed_off = False
         while True:
-            if experiment_name in self._switchback_names:
+            # After the unit path handed off, its definition is (or was) a
+            # switchback: consult the switchback path whatever the name
+            # route says, so a stale route cannot spin this loop. It only
+            # repeats when a refresh changes the definition again.
+            if handed_off or experiment_name in self._switchback_names:
                 if now is None:
                     now = exposed_at if exposed_at is not None else \
                         self.clock.millis()
@@ -1759,6 +1764,7 @@ class Context:
             assignment = self._get_unit_assignment(experiment_name, exposed_at)
             if assignment is not None:
                 return assignment
+            handed_off = True
 
     def _make_switchback_read(self):
         # Made once, under the data lock, so two first switchback reads on

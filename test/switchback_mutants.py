@@ -563,6 +563,11 @@ MUTANTS = [
      "                    experiment_name, key, field.type, field.value)\n"
      "        finally:\n            self.data_lock.release_read()\n\n"
      "        if field is None:\n            return None\n"),
+    ("unit-attempt-drops-exposed-at", CONTEXT,
+     "        return Context.get_assignment(self, experiment_name, exposed_at,\n"
+     "                                      _unit_only=True)",
+     "        return Context.get_assignment(self, experiment_name, None,\n"
+     "                                      _unit_only=True)"),
     ("unit-attempt-through-the-override", CONTEXT,
      "        return Context.get_assignment(self, experiment_name, exposed_at,\n"
      "                                      _unit_only=True)",

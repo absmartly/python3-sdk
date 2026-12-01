@@ -1460,7 +1460,14 @@ class SwitchbackConcurrencyTest(SwitchbackTestCase):
         matcher.refresh_on_next_evaluation = True
         self.clock.now = ANCHOR + 5
         self.assertEqual(0, context.get_treatment("exp_sb"))
+        # The first read opened an epoch after the refresh rebuilt the
+        # names, so it re-added the name: the next read routes to the
+        # switchback path, which drops the stale slot and epoch.
+        self.assertIn("exp_sb", context._switchback_names)
+        self.assertIn("exp_sb", context._switchback_epochs)
         self.assertEqual(1, context.get_treatment("exp_sb"))
+        self.assertNotIn("exp_sb", context._switchback_names)
+        self.assertNotIn("exp_sb", context._switchback_epochs)
         self.assertEqual(1, context.get_pending_count())
 
     def test_refresh_during_a_first_in_period_read_keeps_the_name_routed(self):
@@ -2894,3 +2901,45 @@ class SdkReviewD06faddTest(SwitchbackTestCase):
         switchbacks.get_treatment("exp_sb")
         self.assertIn("_switchback_read", vars(switchbacks))
         self.assertIn("_switchback_epochs", vars(switchbacks))
+
+
+class SdkReviewFd6bfdaTest(SwitchbackTestCase):
+    """Contracts measured unpinned by the sdk-review on fd6bfda."""
+
+    def test_historic_exposure_after_a_switchback_became_a_unit(self):
+        # A peek opens the switchback's epoch; a refresh restores the name
+        # as a unit experiment. A historic get_treatment goes through the
+        # handoff's unit attempt, which must keep the caller's exposed_at.
+        context = self.create_context([switchback(name="exp")])
+        context.peek_treatment("exp")
+        self.assertIn("exp", context._switchback_names)
+        self.refresh_to(context, unit_twin(name="exp"))
+        historic = ANCHOR - 12345
+        context.get_treatment("exp", exposed_at=historic)
+        self.assertEqual(
+            [historic],
+            [e[4] for e in self.published_exposures(context)
+             if e[1] == "exp"])
+
+    def test_a_former_switchback_stays_routed_until_its_epoch_is_dropped(self):
+        # A refresh (and a later prune for another name) keeps a former
+        # switchback's name routed while its epoch is cached, so its next
+        # read takes the switchback path, which drops the stale slots; only
+        # then does the name leave the route.
+        context = self.create_context([switchback(name="exp"),
+                                       switchback(2, "exp_other")])
+        self.clock.now = ANCHOR + 5
+        context.get_treatment("exp")
+        context.get_treatment("exp_other")
+        self.refresh_to(context, unit_twin(name="exp"), unit_twin(
+            2, "exp_other"))
+        self.assertIn("exp", context._switchback_names)
+        self.assertIn("exp_other", context._switchback_names)
+        context.get_treatment("exp_other")
+        # Dropping exp_other's epoch prunes the names: exp's is kept.
+        self.assertNotIn("exp_other", context._switchback_names)
+        self.assertIn("exp", context._switchback_names)
+        self.assertIn("exp", context._switchback_epochs)
+        context.get_treatment("exp")
+        self.assertNotIn("exp", context._switchback_names)
+        self.assertNotIn("exp", context._switchback_epochs)

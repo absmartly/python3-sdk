@@ -563,6 +563,20 @@ MUTANTS = [
      "                    experiment_name, key, field.type, field.value)\n"
      "        finally:\n            self.data_lock.release_read()\n\n"
      "        if field is None:\n            return None\n"),
+    # The handoff loop: a stale route still resolves, and repeats under one
+    # unchanged payload give up instead of spinning.
+    ("handoff-ignores-stale-route", CONTEXT,
+     "            handed_off = True\n",
+     "            pass\n"),
+    ("handoff-never-gives-up", CONTEXT,
+     "                    if stalled >= _MAX_EXPOSURE_ATTEMPTS:\n",
+     "                    if False:\n"),
+    ("handoff-stall-ignores-refresh", CONTEXT,
+     "                else:\n                    stalled = 0\n",
+     "                else:\n                    stalled += 1\n"),
+    ("handoff-stall-exposes", CONTEXT,
+     "        assignment.switchback_silent = True\n        assignment.eligible = False\n        return assignment\n",
+     "        assignment.eligible = False\n        return assignment\n"),
     ("unit-attempt-drops-exposed-at", CONTEXT,
      "        return Context.get_assignment(self, experiment_name, exposed_at,\n"
      "                                      _unit_only=True)",

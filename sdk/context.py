@@ -1747,11 +1747,23 @@ class Context:
             read = self._make_switchback_read()
         read.now = None
         handed_off = False
+        stalled = 0
+        index = None
         while True:
             # After the unit path handed off, its definition is (or was) a
             # switchback: consult the switchback path whatever the name
-            # route says, so a stale route cannot spin this loop. It only
-            # repeats when a refresh changes the definition again.
+            # route says, so a stale route cannot spin this loop. A refresh
+            # changing the definition between the two paths repeats it; a
+            # repeat without one is a routing bug, which must fail fast
+            # rather than hang the read.
+            if handed_off:
+                if self.index is index:
+                    stalled += 1
+                    if stalled >= _MAX_EXPOSURE_ATTEMPTS:
+                        return self._stalled_handoff(experiment_name)
+                else:
+                    stalled = 0
+            index = self.index
             if handed_off or experiment_name in self._switchback_names:
                 if now is None:
                     now = exposed_at if exposed_at is not None else \
@@ -1765,6 +1777,21 @@ class Context:
             if assignment is not None:
                 return assignment
             handed_off = True
+
+    def _stalled_handoff(self, experiment_name):
+        # Neither path would resolve the name under one unchanged payload.
+        # Serve control, recorded nothing (like an unservable switchback),
+        # and report it, instead of spinning.
+        self.log_event(
+            EventType.ERROR,
+            f"Switchback routing did not settle for experiment "
+            f"'{experiment_name}'; serving control")
+        assignment = Assignment()
+        assignment.name = experiment_name
+        assignment.switchback = True
+        assignment.switchback_silent = True
+        assignment.eligible = False
+        return assignment
 
     def _make_switchback_read(self):
         # Made once, under the data lock, so two first switchback reads on

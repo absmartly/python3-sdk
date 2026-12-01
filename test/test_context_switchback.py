@@ -14,6 +14,7 @@ from sdk.audience_matcher import AudienceMatcher
 from sdk.default_context_data_deserializer import \
     DefaultContextDataDeserializer
 from sdk.context import Assignment
+from sdk.context_event_logger import EventType
 from sdk.default_audience_deserializer import DefaultAudienceDeserializer
 from sdk.internal.variant_assigner import VariantAssigner
 from sdk.utils import hash_unit
@@ -2816,7 +2817,7 @@ class SdkReviewD06faddTest(SwitchbackTestCase):
         # A malformed json custom field logs an error to the customer's
         # logger, which reads the context. Two threads reading the field at
         # once must both finish: the field is coerced outside data_lock.
-        from sdk.context_event_logger import ContextEventLogger, EventType
+        from sdk.context_event_logger import ContextEventLogger
         unit = unit_twin(1, "exp_unit", customFieldValues=[
             {"name": "meta", "value": "{not json", "type": "json"}])
         gate = threading.Barrier(2, timeout=5)
@@ -2943,3 +2944,73 @@ class SdkReviewFd6bfdaTest(SwitchbackTestCase):
         context.get_treatment("exp")
         self.assertNotIn("exp", context._switchback_names)
         self.assertNotIn("exp", context._switchback_epochs)
+
+    def _read_bounded(self, context, name):
+        # A read on a daemon thread: a spinning handoff fails the test in
+        # 10 s instead of hanging the suite.
+        result = []
+        thread = threading.Thread(
+            target=lambda: result.append(context.get_treatment(name)),
+            daemon=True)
+        thread.start()
+        thread.join(10)
+        self.assertFalse(thread.is_alive(), "the read did not return")
+        return result
+
+    def test_a_stale_empty_route_still_resolves_the_switchback(self):
+        # The name route lost the switchback: the unit path hands off and
+        # the handoff resolves it on the switchback path anyway.
+        context = self.create_context([switchback()])
+        self.clock.now = ANCHOR + 5
+        context._switchback_names = frozenset()
+        self.assertEqual([EXPECTED_2_ARMS[0]],
+                         self._read_bounded(context, "exp_sb"))
+        self.assert_published(context, exposure(
+            1, "exp_sb", EXPECTED_2_ARMS[0], ANCHOR + 5))
+
+    def test_a_handoff_that_never_settles_serves_control_and_logs(self):
+        # Neither path resolves the name under one unchanged payload (a
+        # routing bug): the read gives up after a few handoffs, serves
+        # control with no exposure and logs an error.
+        context = self.create_context([switchback()])
+        self.clock.now = ANCHOR + 5
+        calls = []
+
+        def never(name, at, now):
+            calls.append(name)
+            return None
+
+        context._get_switchback_assignment = never
+        self.assertEqual([0], self._read_bounded(context, "exp_sb"))
+        self.assertEqual(3, len(calls))
+        self.assertEqual(0, context.get_pending_count())
+        errors = [data for kind, data in self.logger.events
+                  if kind == EventType.ERROR]
+        self.assertEqual(1, len(errors))
+        self.assertIn("exp_sb", str(errors[0]))
+
+    def test_a_refresh_between_handoffs_is_not_a_stall(self):
+        # Each refresh replaces the payload, so the cap counts only repeats
+        # under one unchanged payload: two refreshes, then a settled read.
+        context = self.create_context([switchback()])
+        self.clock.now = ANCHOR + 5
+        original = context._get_switchback_assignment
+        calls = []
+
+        def flaky(name, at, now):
+            # Repeats twice under each of four payloads, each time below
+            # the cap; the cap would give up on the third repeat in total if
+            # refreshes did not reset it.
+            calls.append(name)
+            if len(calls) <= 8:
+                if len(calls) % 2 == 0:
+                    self.refresh_to(context, switchback())
+                return None
+            return original(name, at, now)
+
+        context._get_switchback_assignment = flaky
+        self.assertEqual([EXPECTED_2_ARMS[0]],
+                         self._read_bounded(context, "exp_sb"))
+        self.assertEqual(9, len(calls))
+        self.assertEqual([], [data for kind, data in self.logger.events
+                              if kind == EventType.ERROR])

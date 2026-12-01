@@ -45,7 +45,7 @@ class SystemClockUTCTest(unittest.TestCase):
             env = dict(os.environ, TZ=zone, PYTHONPATH=ROOT)
             out = subprocess.run([sys.executable, "-c", PROBE], env=env,
                                  cwd=ROOT, capture_output=True, text=True,
-                                 check=True).stdout.split()
+                                 check=True, timeout=60).stdout.split()
             before, value, after, offset = (int(v) for v in out)
             if zone != "UTC" and offset == 0:
                 # No tzdata on this host: the zone fell back to UTC, so
@@ -139,7 +139,8 @@ class EventTimestampTimeZoneTest(unittest.TestCase):
                        FACTORY=factory)
             out = subprocess.run([sys.executable, "-c", EVENT_PROBE],
                                  env=env, cwd=ROOT, capture_output=True,
-                                 text=True, check=True).stdout
+                                 text=True, check=True,
+                                 timeout=60).stdout
             stamps = json.loads(out.strip().splitlines()[-1])
             values = [stamps["publishedAt"]] + stamps["exposedAt"] + \
                 stamps["achievedAt"] + stamps["setAt"]

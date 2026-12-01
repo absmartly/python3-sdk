@@ -87,11 +87,20 @@ def allowed(allowed_values, key):
 
 def allow_list(values):
     """switchbackClusterValues as a tuple of strings; None when unset or
-    empty. Non-string entries can never equal a cluster key and are
+    empty. A JSON integer entry is kept as its decimal text, as Java's
+    decoder reads it ([17] admits "17"). Other non-string entries are
     dropped, but a list holding only those still filters every value out."""
     if not isinstance(values, (list, tuple)) or len(values) == 0:
         return None
-    return tuple(v for v in values if isinstance(v, str)) or ("",)
+    kept = []
+    for value in values:
+        if isinstance(value, str):
+            kept.append(value)
+        elif isinstance(value, int) and not isinstance(value, bool):
+            text = switchback_cluster_keys.normalize(value)
+            if text is not None:
+                kept.append(text)
+    return tuple(kept) or ("",)
 
 
 def sources(clusters):

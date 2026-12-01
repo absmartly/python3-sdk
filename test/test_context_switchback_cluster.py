@@ -731,15 +731,46 @@ class ContextSwitchbackClusterRuleTest(ClusterTestCase):
         self.assertEqual(scheduled("s-2"), allowed["variant"])
 
     def test_malformed_allow_lists(self):
-        # Non-string entries never equal a key; a list of only those filters
+        # An integer entry matches its decimal text, like Java; other
+        # non-string entries are dropped, and a list of only those filters
         # every value out. A non-list value is no allow-list.
-        for values, eligible in (([17], False), ([17, "17"], True),
+        for values, eligible in (([17], True), ([17, "17"], True),
                                  ([None], False), ("17", True),
                                  ({"17": 1}, True)):
             assignment = self.serve(
                 {"session_store": 17}, {SESSION: "x1"},
                 [sbc(switchbackClusterValues=values)])
             self.assertEqual(eligible, assignment["eligible"], values)
+        # Dropped, not rendered as text: no attribute equals such an entry.
+        for value, values in (("None", [None]), ("True", [True]),
+                              ("{}", [{}]), ("[]", [[]])):
+            self.assertFalse(self.serve(
+                {"session_store": value}, {SESSION: "x1"},
+                [sbc(switchbackClusterValues=values)])["eligible"], values)
+
+    def test_integer_allow_list_entries_match_their_decimal_text(self):
+        # Owner decision 2026-12-01: [17] admits "17" (and the integer 17),
+        # as Java's decoder reads the entry.
+        for value in ("17", 17):
+            for values in ([17], [-3, 17], [10 ** 20, 17]):
+                self.assertTrue(self.serve(
+                    {"session_store": value}, {SESSION: "x1"},
+                    [sbc(switchbackClusterValues=values)])["eligible"],
+                    (value, values))
+        for value in ("-3", -3):
+            self.assertTrue(self.serve(
+                {"session_store": value}, {SESSION: "x1"},
+                [sbc(switchbackClusterValues=[-3])])["eligible"], value)
+        for value in ("18", "017", " 17", "17.0"):
+            self.assertFalse(self.serve(
+                {"session_store": value}, {SESSION: "x1"},
+                [sbc(switchbackClusterValues=[17])])["eligible"], value)
+
+    def test_allow_list_keeps_integer_entries_as_their_decimal_text(self):
+        self.assertEqual(("17", "-3", "s-1"),
+                         switchback_serving.allow_list([17, -3, "s-1"]))
+        self.assertEqual((str(2 ** 64),),
+                         switchback_serving.allow_list([2 ** 64]))
 
     def test_null_or_empty_filter_assigns_every_value(self):
         for values in (None, []):

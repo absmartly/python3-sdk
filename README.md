@@ -325,7 +325,7 @@ treatment = context.get_treatment("exp_switchback")  # Lisbon's variant in this 
 ```
 
 - Only a non-empty string or a whole-number `int` gives a cluster key (an `int` is keyed as its decimal text, so `42` and `"42"` are the same cluster). Floats (including `3.0`), booleans, `None`, `""`, dicts and lists give no value. Paths separate keys with `/` (`store/city`, `items/0/city`); a quoted segment (`'a/b'`) is a literal key.
-- No value, or two linked units with different values, or a value outside the experiment's allowed cluster values: the unit gets the control variant (0) and no exposure is published. The SDK never falls back to assigning the unit itself.
+- No value, or two linked units with different values, or a value outside the experiment's allowed cluster values: the unit gets the control variant (0) and no exposure is published. An allowed value given as a JSON integer matches its decimal text, as in Java (`[17]` admits `"17"` and `17`). The SDK never falls back to assigning the unit itself.
 - No unit of a linked type: the experiment does not apply (control, nothing published).
 - Before the schedule starts, or with a schedule the SDK cannot serve, the unit gets the control variant and nothing is published. Overrides, assignment rules, strict audiences and full-on variants still apply.
 - The cluster is read once per period: a `set_attribute` later in the same period does not move the unit to another cluster. The next period reads it again.

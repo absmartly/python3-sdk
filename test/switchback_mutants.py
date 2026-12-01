@@ -71,8 +71,10 @@ MUTANTS = [
      "    if not allowed_values:\n        return True",
      "    if allowed_values is None:\n        return True"),
     ("allow-list-str-coerce", SERVING,
-     '    return tuple(v for v in values if isinstance(v, str)) or ("",)',
-     "    return tuple(str(v) for v in values)"),
+     "        elif isinstance(value, int) and not isinstance(value, bool):\n"
+     "            text = switchback_cluster_keys.normalize(value)\n",
+     "        else:\n"
+     "            text = str(value)\n"),
     ("ineligible-under-serving-unit", SERVING,
      "        return SwitchbackServing(INELIGIBLE, first, units[first])",
      "        return SwitchbackServing(INELIGIBLE, serving or first, "
@@ -566,6 +568,14 @@ MUTANTS = [
      "                                      _unit_only=True)",
      "        return self.get_assignment(experiment_name, exposed_at,\n"
      "                                   _unit_only=True)"),
+    # Allow-list entries: an integer matches its decimal text, as Java's
+    # decoder reads it (owner decision 2026-12-01).
+    ("allow-list-drops-integers", SERVING,
+     "        elif isinstance(value, int) and not isinstance(value, bool):\n",
+     "        elif False:\n"),
+    ("allow-list-integer-unnormalized", SERVING,
+     "            text = switchback_cluster_keys.normalize(value)\n",
+     "            text = repr(float(value))\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * i)"),

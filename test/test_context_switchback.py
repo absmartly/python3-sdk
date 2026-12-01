@@ -3582,5 +3582,56 @@ class ReviewA158ab9Test(SwitchbackTestCase):
         self.assertEqual([], calls)
 
 
+class Review28ef43aTest(SwitchbackTestCase):
+    def subclass_context(self, cls, experiments, **kwargs):
+        plain = self.create_context(experiments, **kwargs)
+        context = cls.__new__(cls)
+        context.__dict__.update(plain.__dict__)
+        return context
+
+    def test_treatment_passes_exposed_at_to_a_required_parameter(self):
+        # 0.4.0's get_treatment always called get_assignment(name,
+        # exposed_at=exposed_at), None included: an override requiring the
+        # parameter worked with get_treatment, on a switchback too.
+        from sdk.context import Context
+
+        class Required(Context):
+            def get_assignment(self, name, exposed_at):
+                self.calls.append((name, exposed_at))
+                return super().get_assignment(name, exposed_at)
+
+        self.clock.now = ANCHOR + 5
+        context = self.subclass_context(Required, [switchback()])
+        context.calls = []
+        self.assertEqual(EXPECTED_2_ARMS[0], context.get_treatment("exp_sb"))
+        self.assertEqual([("exp_sb", None)], context.calls)
+        self.assertEqual(EXPECTED_2_ARMS[0],
+                         context.get_treatment("exp_sb", exposed_at=ANCHOR))
+        self.assertEqual(("exp_sb", ANCHOR), context.calls[-1])
+
+    def test_an_identity_change_in_id_or_iteration_exposes_again(self):
+        # Java sameSwitchbackIdentity compares id and iteration: a refresh
+        # that changes either starts a new epoch, which is exposed again in
+        # the same period.
+        for change in ({"iteration": 2}, {"id": 7}):
+            self.client.published.clear()
+            self.clock.now = ANCHOR + 5
+            context = self.create_context([switchback()])
+            context.get_treatment("exp_sb")
+            self.assertEqual(1, len(self.published_exposures(context)),
+                             change)
+            self.refresh_to(context, switchback(**change))
+            self.clock.now = ANCHOR + 6
+            context.get_treatment("exp_sb")
+            published = self.published_exposures(context)
+            self.assertEqual(1, len(published), change)
+            self.assertEqual(ANCHOR + 6, published[0][4], change)
+
+    def test_a_float_exposed_at_is_floored_into_its_period(self):
+        context = self.create_context([switchback()])
+        self.assertEqual(EXPECTED_2_ARMS[0], context.get_treatment(
+            "exp_sb", exposed_at=ANCHOR + HOUR - 0.5))
+
+
 if __name__ == "__main__":
     unittest.main()

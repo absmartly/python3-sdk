@@ -358,8 +358,8 @@ MUTANTS = [
      '                if (experiment is not None and\n                        experiment.switchback is not None) or \\\n                        assignment.switchback:',
      '                if assignment.switchback:'),
     ('zero-time-is-absent', CONTEXT,
-     '            now = exposed_at if exposed_at is not None else \\\n                self.clock.millis()\n            assignment = self._assignment_at(experiment_name, exposed_at, now)\n',
-     '            now = exposed_at if exposed_at else \\\n                self.clock.millis()\n            assignment = self._assignment_at(experiment_name, exposed_at, now)\n'),
+     '            now = exposed_at if exposed_at is not None else \\\n                self.clock.millis()\n            assignment = self._assignment_at(experiment_name, exposed_at, now,\n',
+     '            now = exposed_at if exposed_at else \\\n                self.clock.millis()\n            assignment = self._assignment_at(experiment_name, exposed_at, now,\n'),
     ('handoff-zero-time-is-absent', CONTEXT,
      '                if now is None:\n                    now = exposed_at if exposed_at is not None else \\\n                        self.clock.millis()\n',
      '                if now is None:\n                    now = exposed_at if exposed_at else \\\n                        self.clock.millis()\n'),
@@ -648,12 +648,9 @@ MUTANTS = [
     ('retired-slot-offered-to-hook', CONTEXT,
      '                self.event_lock.acquire_write()\n                if assignment.retired:\n                    return False\n            finally:\n                self.event_lock.release_write()\n            view = copy.copy(assignment)',
      '                self.event_lock.acquire_write()\n            finally:\n                self.event_lock.release_write()\n            view = copy.copy(assignment)'),
-    ("override-gets-positional-exposed-at", CONTEXT,
-     "            if exposed_at is None:\n"
-     "                return self.get_assignment(experiment_name)\n"
-     "            return self.get_assignment(experiment_name,\n"
-     "                                       exposed_at=exposed_at)\n",
-     "            return self.get_assignment(experiment_name, exposed_at)\n"),
+    ('override-gets-positional-exposed-at', CONTEXT,
+     '            if exposed_at is None and not treatment:\n                return self.get_assignment(experiment_name)\n            return self.get_assignment(experiment_name,\n                                       exposed_at=exposed_at)\n',
+     '            if exposed_at is None and not treatment:\n                return self.get_assignment(experiment_name)\n            return self.get_assignment(experiment_name, exposed_at)\n'),
     ("cached-slot-reparses-definition", CONTEXT,
      "        if not cached.switchback or cached.switchback_generation != \\\n"
      "                experiment.switchback.generation:\n"
@@ -662,6 +659,18 @@ MUTANTS = [
      "        if not cached.switchback or cached.switchback_generation != \\\n"
      "                experiment.switchback.generation:\n"
      "            return False\n"),
+    ("treatment-drops-none-exposed-at", CONTEXT,
+     "            if exposed_at is None and not treatment:\n",
+     "            if exposed_at is None:\n"),
+    ("identity-ignores-iteration", CONTEXT,
+     '        _identity_value(getattr(experiment, "iteration", None)),\n',
+     ""),
+    ("identity-ignores-id", CONTEXT,
+     '        _identity_value(getattr(experiment, "id", None)),\n',
+     ""),
+    ("float-exposed-at-ceiled", CONTEXT,
+     "            now = math.floor(now)\n",
+     "            now = math.ceil(now)\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

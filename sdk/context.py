@@ -1532,7 +1532,8 @@ class Context:
         for _ in range(_MAX_EXPOSURE_ATTEMPTS):
             now = exposed_at if exposed_at is not None else \
                 self.clock.millis()
-            assignment = self._assignment_at(experiment_name, exposed_at, now)
+            assignment = self._assignment_at(experiment_name, exposed_at, now,
+                                             treatment=True)
             if assignment.exposed.value or self._expose_at(assignment, now):
                 break
         return assignment.variant
@@ -1549,11 +1550,12 @@ class Context:
             return assignment
         return self._assignment_at(experiment_name, None, now)
 
-    def _assignment_at(self, experiment_name, exposed_at, now):
+    def _assignment_at(self, experiment_name, exposed_at, now,
+                       treatment=False):
         if getattr(self.get_assignment, "__func__", None) is not \
                 Context.get_assignment:
             return self._override_assignment_at(experiment_name, exposed_at,
-                                                now)
+                                                now, treatment)
         if experiment_name in self._switchback_names:
             assignment = self._get_switchback_assignment(
                 experiment_name, exposed_at, now)
@@ -1561,7 +1563,8 @@ class Context:
                 return assignment
         return self._get_assignment_at(experiment_name, exposed_at, now)
 
-    def _override_assignment_at(self, experiment_name, exposed_at, now):
+    def _override_assignment_at(self, experiment_name, exposed_at, now,
+                                treatment=False):
         # Scope the clock reading to this lookup, not to the last lookup on
         # the thread. A released-signature override can call super(), copy
         # its result and perform nested reads without losing its changes or
@@ -1572,10 +1575,11 @@ class Context:
         previous = getattr(read, "scope", None)
         read.scope = (experiment_name, now)
         try:
-            # The released calling convention: the name alone, and
-            # exposed_at only as a keyword when given, so an override with a
-            # keyword-only or **kwargs signature keeps working.
-            if exposed_at is None:
+            # The released calling convention: get_treatment always passed
+            # exposed_at as a keyword (None included), and variable walks and
+            # peeks passed the name alone, so every override signature that
+            # worked with a read API in 0.4.0 keeps working with it.
+            if exposed_at is None and not treatment:
                 return self.get_assignment(experiment_name)
             return self.get_assignment(experiment_name,
                                        exposed_at=exposed_at)

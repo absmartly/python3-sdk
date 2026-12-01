@@ -3014,3 +3014,42 @@ class SdkReviewFd6bfdaTest(SwitchbackTestCase):
         self.assertEqual(9, len(calls))
         self.assertEqual([], [data for kind, data in self.logger.events
                               if kind == EventType.ERROR])
+
+    def test_a_handoff_stalls_after_a_refresh_still_gives_up(self):
+        # One refresh during the read, then the payload stops changing:
+        # the cap counts against the latest payload, so it still fires.
+        context = self.create_context([switchback()])
+        self.clock.now = ANCHOR + 5
+        calls = []
+
+        def refresh_once_then_never(name, at, now):
+            calls.append(name)
+            if len(calls) == 1:
+                self.refresh_to(context, switchback())
+            return None
+
+        context._get_switchback_assignment = refresh_once_then_never
+        self.assertEqual([0], self._read_bounded(context, "exp_sb"))
+        self.assertLessEqual(len(calls), 5)
+        self.assertEqual(1, len([data for kind, data in self.logger.events
+                                 if kind == EventType.ERROR]))
+
+    def test_a_variable_walk_moves_past_a_stalled_switchback(self):
+        # The give-up placeholder has no variables: a shared key's walk
+        # moves on and the next candidate wins and is exposed.
+        unit = unit_twin(2, "exp_unit", fullOnVariant=1, variants=[
+            {"name": "A", "config": json.dumps({"sb.arm": 10})},
+            {"name": "B", "config": json.dumps({"sb.arm": 11})}])
+        context = self.create_context([switchback(), unit])
+        self.clock.now = ANCHOR + 5
+        context._get_switchback_assignment = lambda name, at, now: None
+        context._switchback_names = frozenset()
+        result = []
+        thread = threading.Thread(target=lambda: result.append(
+            context.get_variable_value("sb.arm", -1)), daemon=True)
+        thread.start()
+        thread.join(10)
+        self.assertFalse(thread.is_alive())
+        self.assertEqual([11], result)
+        self.assertEqual(["exp_unit"], [e[1] for e in
+                                        self.published_exposures(context)])

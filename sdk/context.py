@@ -40,6 +40,10 @@ logger = logging.getLogger(__name__)
 # retiring the assignment they resolved, as in the Java SDK.
 _MAX_EXPOSURE_ATTEMPTS = 3
 
+# Switchback handoffs a read repeats under one unchanged payload before it
+# gives up (a routing bug): it then serves control instead of spinning.
+_MAX_STALLED_HANDOFFS = 3
+
 # The Collector's switchback anchor bounds (Registry): an anchor must be hour
 # aligned and in [0, 10000-01-01T00:00:00Z).
 _SWITCHBACK_ANCHOR_ALIGNMENT_MS = 3_600_000
@@ -1759,7 +1763,7 @@ class Context:
             if handed_off:
                 if self.index is index:
                     stalled += 1
-                    if stalled >= _MAX_EXPOSURE_ATTEMPTS:
+                    if stalled >= _MAX_STALLED_HANDOFFS:
                         return self._stalled_handoff(experiment_name)
                 else:
                     stalled = 0
@@ -1780,8 +1784,9 @@ class Context:
 
     def _stalled_handoff(self, experiment_name):
         # Neither path would resolve the name under one unchanged payload.
-        # Serve control, recorded nothing (like an unservable switchback),
-        # and report it, instead of spinning.
+        # Serve control and record nothing for this experiment, and report
+        # it, instead of spinning. The placeholder has no variables, so a
+        # variable walk moves on to the key's next candidate.
         self.log_event(
             EventType.ERROR,
             f"Switchback routing did not settle for experiment "

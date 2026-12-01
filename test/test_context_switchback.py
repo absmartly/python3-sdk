@@ -3425,10 +3425,12 @@ class Review86c9a79Test(SwitchbackTestCase):
                 return result
 
         matcher = Rewriting(DefaultAudienceDeserializer())
-        rules = json.dumps({"rules": [{"type": "assign", "environments": [],
-            "variant": 1, "condition": {"filter": [
+        rules = json.dumps({"rules": [{
+            "type": "assign", "environments": [], "variant": 1,
+            "condition": {"filter": [
                 {"eq": [{"var": "vip"}, {"value": True}]}]}}]})
-        context = self.create_context([switchback(assignmentRules=rules)],
+        context = self.create_context(
+            [switchback(assignmentRules=rules)],
             attributes={"tier": "gold"}, audience_matcher=matcher)
         matcher.context = context
         self.clock.now = ANCHOR + 5

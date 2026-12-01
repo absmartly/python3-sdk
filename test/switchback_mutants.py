@@ -674,6 +674,13 @@ MUTANTS = [
     ("walk-passes-none-exposed-at", CONTEXT,
      "            if exposed_at is None and not treatment:\n",
      "            if False:\n"),
+    ("new-slot-attrs-seq-unstamped", CONTEXT,
+     "        assignment.switchback_custom = custom\n",
+     "        assignment.switchback_custom = custom\n"
+     "        assignment.attrs_seq = 0\n"),
+    ("non-finite-exposed-at-floored", CONTEXT,
+     "        if isinstance(now, float) and math.isfinite(now):\n",
+     "        if isinstance(now, float):\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

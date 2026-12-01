@@ -3648,6 +3648,24 @@ class Review28ef43aTest(SwitchbackTestCase):
                              getattr(context, api)(*args), api)
             self.assertEqual(["exp_sb"], context.calls, api)
 
+    def test_a_new_slot_records_the_attribute_state_it_was_resolved_at(self):
+        # A new period slot stamps the attribute sequence it was resolved
+        # against, so its first reads do not re-check the rules.
+        matcher = CountingAudienceMatcher()
+        context = self.create_context(
+            [switchback(assignmentRules=ASSIGN_VARIANT_1_TO_US)],
+            attributes={"country": "US"}, audience_matcher=matcher)
+        self.clock.now = ANCHOR + 5
+        for _ in range(5):
+            self.assertEqual(1, context.peek_treatment("exp_sb"))
+        self.assertEqual(1, matcher.rule_evaluations)
+
+    def test_a_non_finite_exposed_at_serves_control(self):
+        context = self.create_context([switchback()])
+        for exposed_at in (float("inf"), float("-inf"), float("nan")):
+            self.assertEqual(0, context.get_treatment(
+                "exp_sb", exposed_at=exposed_at), exposed_at)
+
     def test_a_float_exposed_at_is_floored_into_its_period(self):
         context = self.create_context([switchback()])
         self.assertEqual(EXPECTED_2_ARMS[0], context.get_treatment(

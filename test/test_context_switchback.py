@@ -4273,6 +4273,14 @@ class Review6282e33Test(SwitchbackTestCase):
                          [(e[3], e[4]) for e in
                           self.published_exposures(context)])
 
+    def test_silent_switchback_is_not_offered_to_queue_hook(self):
+        self.clock.now = ANCHOR - 1
+        context = self.create_context([switchback()])
+        offered = []
+        context.queue_exposure = offered.append
+        self.assertEqual(0, context.get_treatment("exp_sb"))
+        self.assertEqual([], offered)
+
     def test_direct_queue_rejects_silent_switchback_assignments(self):
         self.clock.now = ANCHOR + 7
         context = self.create_context([switchback()])

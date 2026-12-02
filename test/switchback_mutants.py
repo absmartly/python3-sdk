@@ -54,7 +54,10 @@ def analysis_field(name):
 # refresh always invalidates the walk, which then retries at its kept
 # reading: the slot resolved at the later reading is neither returned nor
 # exposed. test_walk_double_handoff_after_a_switchback_keeps_the_reading
-# pins the result.
+# pins the result. Also not probed: dropping `slot is assignment` from
+# _override_assignment_at's token match. The slot itself then falls through
+# to the switchback_slot fallback, which picks the same entry: this scope's
+# latest lookup of that slot.
 MUTANTS = [
     # Cluster order and serving unit.
     ("cluster-order-sorted", SERVING,
@@ -725,8 +728,10 @@ MUTANTS = [
      "        if True and \\\n"
      "                getattr(self.get_assignment"),
     ('override-keeps-only-the-last-lookup', CONTEXT,
-     '            for slot, slot_now, token in reversed(scope[2]):\n',
-     '            for slot, slot_now, token in scope[2][-1:]:\n'),
+     '            for slot, slot_now, token in reversed(scope[2]):\n'
+     '                # The slot itself takes its latest lookup; a copy takes the\n',
+     '            for slot, slot_now, token in scope[2][-1:]:\n'
+     '                # The slot itself takes its latest lookup; a copy takes the\n'),
     ("non-finite-time-served", CONTEXT,
      "            if self._non_finite(now):\n"
      "                # A non-finite time selects no period and cannot be an\n",
@@ -742,8 +747,10 @@ MUTANTS = [
      "            if switchback is not None and not self._non_finite(now) and (\n",
      "            if switchback is not None and (\n"),
     ('override-uses-the-first-lookup', CONTEXT,
-     '            for slot, slot_now, token in reversed(scope[2]):\n',
-     '            for slot, slot_now, token in scope[2]:\n'),
+     '            for slot, slot_now, token in reversed(scope[2]):\n'
+     '                # The slot itself takes its latest lookup; a copy takes the\n',
+     '            for slot, slot_now, token in scope[2]:\n'
+     '                # The slot itself takes its latest lookup; a copy takes the\n'),
     ("non-finite-only-infinities", CONTEXT,
      "        return isinstance(value, float) and not math.isfinite(value)\n",
      "        return isinstance(value, float) and value in (math.inf, -math.inf)\n"),
@@ -794,6 +801,15 @@ MUTANTS = [
     ("lookup-token-not-stamped", CONTEXT,
      "                        assignment.switchback_lookup = token\n",
      ""),
+    ("restamped-copy-has-no-fallback", CONTEXT,
+     "                source = getattr(assignment, \"switchback_slot\", None)\n",
+     "                source = None\n"),
+    ("only-timed-lookups-recorded", CONTEXT,
+     "                    if scope is not None and scope[0] == experiment_name:\n"
+     "                        token = object()\n",
+     "                    if scope is not None and scope[0] == experiment_name"
+     " and \\\n                            exposed_at is not None:\n"
+     "                        token = object()\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

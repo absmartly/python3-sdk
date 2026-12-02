@@ -4190,5 +4190,76 @@ class ReviewD9d2323Test(SwitchbackTestCase):
                           self.published_exposures(context)])
 
 
+class Review6282e33Test(SwitchbackTestCase):
+    def test_another_lookup_of_the_slot_keeps_the_overrides_time(self):
+        # The override pins exp_sb at +7 (period 0) while the clock is in
+        # period 1; between super() and its return, a nested peek or another
+        # thread's peek (joined) looks the same slot up at the clock. The
+        # exposure, of the slot or of a copy of it, is at +7.
+        import copy
+        from sdk.context import Context
+
+        class Pin(Context):
+            copying = False
+            mode = None
+            inner = False
+
+            def get_assignment(self, name, exposed_at=None):
+                if exposed_at is None:
+                    exposed_at = ANCHOR + 7
+                result = super().get_assignment(name, exposed_at=exposed_at)
+                if not self.inner:
+                    self.inner = True
+                    try:
+                        if self.mode == "nested":
+                            self.peek_treatment(name)
+                        else:
+                            other = threading.Thread(
+                                target=self.peek_treatment, args=(name,))
+                            other.start()
+                            other.join()
+                    finally:
+                        self.inner = False
+                return copy.copy(result) if self.copying else result
+
+        for mode in ("nested", "thread"):
+            for copying in (False, True):
+                for api in ("get_treatment", "get_variable_value"):
+                    case = (mode, copying, api)
+                    self.client.published.clear()
+                    self.clock.now = ANCHOR
+                    context = self.subclass_context(Pin, [switchback()])
+                    context.mode, context.copying = mode, copying
+                    self.clock.now = ANCHOR + HOUR + 5
+                    if api == "get_treatment":
+                        value = context.get_treatment("exp_sb")
+                    else:
+                        value = context.get_variable_value("sb.arm", -1)
+                    self.assertEqual(EXPECTED_2_ARMS[0], value, case)
+                    self.assertEqual(
+                        [("exp_sb", EXPECTED_2_ARMS[0], ANCHOR + 7)],
+                        [(e[1], e[3], e[4]) for e in
+                         self.published_exposures(context)], case)
+
+    def test_the_overrides_last_lookup_without_a_time_sets_the_time(self):
+        # The override looks the slot up at +HOUR+9, then again without a
+        # time (the clock, +HOUR+5), and returns the second: exposed at the
+        # clock's reading.
+        from sdk.context import Context
+
+        class Twice(Context):
+            def get_assignment(self, name, exposed_at=None):
+                super().get_assignment(name, exposed_at=ANCHOR + HOUR + 9)
+                return super().get_assignment(name)
+
+        self.clock.now = ANCHOR
+        context = self.subclass_context(Twice, [switchback()])
+        self.clock.now = ANCHOR + HOUR + 5
+        context.get_treatment("exp_sb")
+        self.assertEqual([("exp_sb", ANCHOR + HOUR + 5)],
+                         [(e[1], e[4]) for e in
+                          self.published_exposures(context)])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1646,6 +1646,17 @@ class Context:
                         is token:
                     read.resolved = (assignment, slot_now)
                     break
+            else:
+                # The token is the slot's latest stamp, so another thread's
+                # (or a nested read's) lookup of the same slot before the
+                # copy was taken replaced it: the copy takes this scope's
+                # latest lookup of the slot it was copied from.
+                source = getattr(assignment, "switchback_slot", None)
+                for slot, slot_now, token in reversed(scope[2]):
+                    if source is not None and \
+                            slot.switchback_slot is source:
+                        read.resolved = (assignment, slot_now)
+                        break
 
     def get_variable_keys(self):
         """Map each variable key to the name of one experiment defining it.

@@ -793,11 +793,28 @@ MUTANTS = [
      " and \\\n                            exposed_at is not None:\n"
      "                        assignment._lookup_read = read\n"),
     ("queue-accepts-silent-switchback", CONTEXT,
-     "                assignment.switchback_silent or self._non_finite(exposed_at)):\n",
-     "                self._non_finite(exposed_at)):\n"),
+     "        if source.switchback_silent or self._non_finite(exposed_at):\n",
+     "        if self._non_finite(exposed_at):\n"),
     ("queue-accepts-non-finite-switchback-time", CONTEXT,
-     "                assignment.switchback_silent or self._non_finite(exposed_at)):\n",
-     "                assignment.switchback_silent):\n"),
+     "        if source.switchback_silent or self._non_finite(exposed_at):\n",
+     "        if source.switchback_silent:\n"),
+    ("queue-accepts-wrong-period", CONTEXT,
+     "                source._schedule.period(exposed_at) != source._period:\n",
+     "                False:\n"),
+    ("queue-reads-timestamp-before-lifecycle-check", CONTEXT,
+     "    def queue_exposure(self, assignment: Assignment):\n"
+     "        try:\n",
+     "    def queue_exposure(self, assignment: Assignment):\n"
+     "        self.clock.millis()\n"
+     "        try:\n"),
+    ("unit-queue-accepts-epoch-zero", CONTEXT,
+     "                    assignment.exposedAt or self.clock.millis())\n",
+     "                    assignment.exposedAt if assignment.exposedAt is not None\n"
+     "                    else self.clock.millis())\n"),
+    ("switchback-queue-loses-epoch-zero", CONTEXT,
+     "                    assignment, exposed_at if exposed_at is not None\n"
+     "                    else self.clock.millis())\n",
+     "                    assignment, exposed_at or self.clock.millis())\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

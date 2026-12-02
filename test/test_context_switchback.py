@@ -4328,5 +4328,91 @@ class Review6282e33Test(SwitchbackTestCase):
                           self.published_exposures(context)])
 
 
+class Review539c735Test(SwitchbackTestCase):
+    def test_unit_queue_reads_the_clock_under_the_event_lock(self):
+        context = self.create_context([unit_twin()])
+        context.get_assignment("exp_unit")
+        acquire = context.event_lock.acquire_write
+
+        def acquire_and_advance():
+            acquire()
+            self.clock.now = ANCHOR + 2000
+
+        context.event_lock.acquire_write = acquire_and_advance
+        try:
+            context.get_treatment("exp_unit")
+        finally:
+            context.event_lock.acquire_write = acquire
+        self.assertEqual([ANCHOR + 2000],
+                         [e[4] for e in self.published_exposures(context)])
+
+    def test_unit_queue_zero_uses_the_clock(self):
+        context = self.create_context([unit_twin()])
+        slot = context.get_assignment("exp_unit")
+        slot.exposedAt = 0
+        context.queue_exposure(slot)
+        self.assertEqual([ANCHOR],
+                         [e[4] for e in self.published_exposures(context)])
+
+    def test_closed_unit_queue_checks_lifecycle_before_reading_clock(self):
+        from sdk.context_error import ContextError
+
+        context = self.create_context([unit_twin()])
+        slot = context.get_assignment("exp_unit")
+        context.close()
+
+        def fail():
+            raise AssertionError("closed queue should not read the clock")
+
+        self.clock.millis = fail
+        with self.assertRaises(ContextError):
+            context.queue_exposure(slot)
+        self.assertFalse(slot.exposed.value)
+
+    def test_direct_queue_rejects_another_switchback_period(self):
+        for explicit in (False, True):
+            with self.subTest(explicit=explicit):
+                self.client.published.clear()
+                first, second = ANCHOR + 7, ANCHOR + HOUR + 9
+                self.clock.now = first
+                context = self.create_context([switchback()])
+                now = second if explicit else first
+                slot = context.get_assignment(
+                    "exp_sb", exposed_at=now if explicit else None)
+                self.clock.now = first if explicit else second
+                context.queue_exposure(slot)
+                self.assertFalse(slot.exposed.value)
+                self.assertEqual(0, context.get_pending_count())
+                slot.exposedAt = now
+                context.queue_exposure(slot)
+                self.assertEqual([(EXPECTED_2_ARMS[int(explicit)], now)],
+                                 [(e[3], e[4]) for e in
+                                  self.published_exposures(context)])
+
+    def test_direct_queue_rejects_non_finite_time_for_pending_override(self):
+        self.clock.now = ANCHOR - 1
+        context = self.create_context([switchback()], overrides={"exp_sb": 1})
+        slot = context.get_assignment("exp_sb")
+        self.assertTrue(slot.overridden)
+        self.assertFalse(slot.switchback_silent)
+        for now in (math.inf, -math.inf, math.nan):
+            with self.subTest(now=now):
+                slot.exposedAt = now
+                context.queue_exposure(slot)
+                self.assertFalse(slot.exposed.value)
+        self.assertEqual([], self.published_exposures(context))
+
+    def test_direct_switchback_queue_keeps_an_explicit_zero(self):
+        self.clock.now = 0
+        context = self.create_context([switchback(switchbackStartAt=0)])
+        self.clock.now = 1
+        slot = context.get_assignment("exp_sb", exposed_at=0)
+        slot.exposedAt = 0
+        context.queue_exposure(slot)
+        self.assertEqual([(EXPECTED_2_ARMS[0], 0)],
+                         [(e[3], e[4]) for e in
+                          self.published_exposures(context)])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -125,6 +125,8 @@ class _SwitchbackAssignment(Assignment):
     # Only the scope token and time are retained on a copy.
     _lookup_read = None
     _copied_lookup = None
+    _schedule = None
+    _period = None
 
     def __copy__(self):
         clone = object.__new__(type(self))
@@ -1572,7 +1574,8 @@ class Context:
                 self._read_time_of(assignment) is None:
             return self._switchback_treatment(experiment_name, exposed_at)
         if (not assignment.exposed.value or assignment.holdouts_pending) and \
-                not self._expose_at(assignment, None):
+                not (self._expose_at(assignment, None) if assignment.switchback
+                     else self._expose(assignment)):
             for _ in range(_MAX_EXPOSURE_ATTEMPTS - 1):
                 assignment = self.get_assignment(experiment_name,
                                                  exposed_at=exposed_at)
@@ -2357,6 +2360,8 @@ class Context:
             assignment.switchback = True
             assignment.switchback_slot = assignment
             assignment.switchback_generation = switchback.generation
+            assignment._schedule = switchback
+            assignment._period = period
             # Within one period slot the serving unit and cluster key are
             # read once: a slot replaced in the same epoch, for example after
             # set_attribute changed the audience, keeps its cluster.
@@ -2851,7 +2856,7 @@ class Context:
         return self._expose(assignment)
 
     def _expose(self, assignment: Assignment, offer_holdouts: bool = True,
-                holdouts_first: bool = False, resolved_at=None):
+                holdouts_first: bool = False):
         """Expose an assignment; False when set_unit retired it first.
 
         JS _triggerExposures: a held-out experiment publishes no exposure of
@@ -2866,14 +2871,7 @@ class Context:
         the walk; through a queue_exposure override it passes
         offer_holdouts=False, since its walk already offered the holdouts
         (_expose_holdouts) and a declined one is not offered twice in a read.
-
-        A switchback exposure is stamped with resolved_at, the clock reading
-        that selected its period: analysis derives the period from
-        exposedAt, so a later reading could place the variant in the next
-        period. Unit experiments read the clock when the exposure is queued.
         """
-        if assignment.switchback:
-            return self._expose_switchback(assignment, resolved_at)
         if assignment.holdout_assignments is None:
             if getattr(self.queue_exposure, "__func__", None) is \
                     Context.queue_exposure:
@@ -3170,11 +3168,8 @@ class Context:
             # A placeholder computed before recovery: its experiment is
             # now known, so the next read recomputes and exposes it.
             return None
-        if getattr(_source(assignment), "retired", False):
+        if getattr(assignment, "retired", False):
             return False
-        if getattr(assignment, "switchback", False) and (
-                assignment.switchback_silent or self._non_finite(exposed_at)):
-            return None
         if not assignment.exposed.compare_and_set(False, True):
             return None
         exposure = Exposure()
@@ -3195,20 +3190,46 @@ class Context:
         self.exposures.append(exposure)
         return exposure
 
+    def _accept_switchback_exposure(self, assignment, exposed_at):
+        source = _source(assignment)
+        if source.retired:
+            return False
+        if source.switchback_silent or self._non_finite(exposed_at):
+            return None
+        # A manual queue call may happen long after get_assignment, whose
+        # timestamp isn't written onto the shared slot. Reject times that
+        # would report the variant under a different period.
+        if source._schedule is not None and \
+                source._schedule.period(exposed_at) != source._period:
+            return None
+        return self._accept_exposure(assignment, assignment.name, exposed_at)
+
     def queue_exposure(self, assignment: Assignment):
-        exposed_at = assignment.exposedAt
-        return self._queue_exposure_at(
-            assignment, exposed_at if exposed_at is not None
-            else self.clock.millis())
+        try:
+            self.event_lock.acquire_write()
+            self.check_not_closed()
+            if isinstance(assignment, _SwitchbackAssignment):
+                exposed_at = assignment.exposedAt
+                exposure = self._accept_switchback_exposure(
+                    assignment, exposed_at if exposed_at is not None
+                    else self.clock.millis())
+            else:
+                exposure = self._accept_exposure(
+                    assignment, assignment.name,
+                    assignment.exposedAt or self.clock.millis())
+        finally:
+            self.event_lock.release_write()
+
+        if not exposure:
+            return exposure
+        self.log_event(EventType.EXPOSURE, exposure)
+        self.set_timeout()
 
     def _queue_exposure_at(self, assignment: Assignment, exposed_at):
         try:
             self.event_lock.acquire_write()
-            # Only mark the assignment exposed once the queue accepts the
-            # exposure: a context that started closing rejects it instead.
             self.check_not_closed()
-            exposure = self._accept_exposure(
-                assignment, assignment.name, exposed_at)
+            exposure = self._accept_switchback_exposure(assignment, exposed_at)
         finally:
             self.event_lock.release_write()
 

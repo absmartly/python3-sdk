@@ -39,7 +39,11 @@ def analysis_field(name):
 # routed switchback name, or after the unit path returned None; that can be
 # a unit name when a refresh restored a unit definition, but the switchback
 # path then returns None for it and the unit path resolves it, so neither
-# changes a result. The cost they would add is outside these probes; the
+# changes a result. Also not probed: dropping _resolved_time's slot check.
+# _override_assignment_at sets read.resolved to the slot it is about to
+# return, as the last step of every override lookup, and every caller reads
+# it right after its own lookup, so the record always names the caller's
+# slot (or a copy); the check is defensive only. The cost they would add is outside these probes; the
 # unit fast paths are pinned by the routing tests. Also not probed: making
 # _assignment_at's fallback read the clock again (get_assignment instead of
 # _get_assignment_at with the walk's reading). Only the shared-key walk
@@ -723,6 +727,18 @@ MUTANTS = [
     ("non-finite-time-served", CONTEXT,
      "            if switchback is not None and self._non_finite(now):\n",
      "            if False:\n"),
+    ("walk-unit-branch-time-dropped", CONTEXT,
+     "                assignment = self._unit_first_at(name, now)\n"
+     "                times[id(assignment)] = self._resolved_time(assignment, now)\n",
+     "                assignment = self._unit_first_at(name, now)\n"),
+    ("copy-loses-the-chosen-time", CONTEXT,
+     "        slot is assignment or (\n",
+     "        slot is assignment or False and (\n"),
+    ("peek-scope-for-every-name", CONTEXT,
+     "        if experiment_name in self._switchback_names and \\\n"
+     "                getattr(self.get_assignment",
+     "        if True and \\\n"
+     "                getattr(self.get_assignment"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

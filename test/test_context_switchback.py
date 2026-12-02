@@ -3760,5 +3760,106 @@ class Review28ef43aTest(SwitchbackTestCase):
             "exp_sb", exposed_at=ANCHOR + HOUR - 0.5))
 
 
+class Review54c09b4Test(SwitchbackTestCase):
+    def subclass_context(self, cls, experiments, **kwargs):
+        plain = self.create_context(experiments, **kwargs)
+        context = cls.__new__(cls)
+        context.__dict__.update(plain.__dict__)
+        return context
+
+    def test_subclass_peek_on_unit_experiment_makes_no_switchback_state(self):
+        # A peek through a get_assignment override keeps 0.4.0's path for a
+        # unit experiment: no switchback state, no timing scope.
+        from sdk.context import Context
+
+        class Sub(Context):
+            def get_assignment(self, name, exposed_at=None):
+                return super().get_assignment(name, exposed_at)
+
+        context = self.subclass_context(Sub, [unit_twin(1, "exp_unit")])
+        context.peek_treatment("exp_unit")
+        self.assertNotIn("_switchback_read", vars(context))
+
+    def test_copying_override_exposes_at_the_time_it_chose(self):
+        # An override returning a copy of super()'s slot, at a time it
+        # chose: the exposure is stamped with that time, so the collector
+        # sees the variant in the period that served it.
+        import copy
+        from sdk.context import Context
+
+        class PinnedCopy(Context):
+            def get_assignment(self, name, exposed_at=None):
+                if exposed_at is None:
+                    exposed_at = ANCHOR + 7
+                return copy.copy(super().get_assignment(
+                    name, exposed_at=exposed_at))
+
+        for api in ("get_treatment", "get_variable_value"):
+            self.client.published.clear()
+            self.clock.now = ANCHOR
+            context = self.subclass_context(PinnedCopy, [switchback()])
+            self.clock.now = ANCHOR + HOUR + 5
+            if api == "get_treatment":
+                value = context.get_treatment("exp_sb")
+            else:
+                value = context.get_variable_value("sb.arm", -1)
+            self.assertEqual(EXPECTED_2_ARMS[0], value, api)
+            self.assertEqual([(EXPECTED_2_ARMS[0], ANCHOR + 7)],
+                             [(e[3], e[4]) for e in
+                              self.published_exposures(context)], api)
+
+    def test_a_walk_handoff_through_a_pinning_override_uses_its_time(self):
+        # exp_a (a silent switchback) sets the walk's reading in period 1.
+        # exp_b, a unit experiment by name, has become a switchback; the
+        # override resolves it at the time it pins (period 0), and the walk
+        # exposes it at that time.
+        from sdk.context import Context
+
+        class Pinned(Context):
+            def get_assignment(self, name, exposed_at=None):
+                if name == "exp_b" and exposed_at is None:
+                    exposed_at = ANCHOR + 7
+                return super().get_assignment(name, exposed_at=exposed_at)
+
+        silent = switchback(1, "exp_a", unitType="other_id",
+                            switchbackClusters=clusters("other_id",
+                                                        CLUSTER_PATH))
+        self.clock.now = ANCHOR
+        context = self.subclass_context(Pinned,
+                                        [silent, switchback(2, "exp_b")])
+        context._switchback_names = context._switchback_names - {"exp_b"}
+        self.clock.now = ANCHOR + HOUR + 5
+        self.assertEqual(EXPECTED_2_ARMS[0],
+                         context.get_variable_value("sb.arm", -1))
+        self.assertEqual([("exp_b", EXPECTED_2_ARMS[0], ANCHOR + 7)],
+                         [(e[1], e[3], e[4]) for e in
+                          self.published_exposures(context)])
+
+    def test_a_stale_override_time_never_stamps_another_slot(self):
+        # An override lookup of exp_a at a pinned time leaves its record;
+        # a later read of exp_b must expose at its own reading.
+        from sdk.context import Context
+
+        class Pinned(Context):
+            def get_assignment(self, name, exposed_at=None):
+                if name == "exp_a" and exposed_at is None:
+                    exposed_at = ANCHOR + 7
+                return super().get_assignment(name, exposed_at=exposed_at)
+
+        self.clock.now = ANCHOR
+        context = self.subclass_context(Pinned, [
+            switchback(1, "exp_a", variants=[
+                {"name": "A", "config": None},
+                {"name": "B", "config": None}]),
+            switchback(2, "exp_b")])
+        self.clock.now = ANCHOR + HOUR + 5
+        context.peek_treatment("exp_a")
+        context._switchback_names = context._switchback_names - {"exp_b"}
+        value = context.get_treatment("exp_b")
+        self.assertEqual([("exp_b", value, ANCHOR + HOUR + 5)],
+                         [(e[1], e[3], e[4]) for e in
+                          self.published_exposures(context)])
+
+
 if __name__ == "__main__":
     unittest.main()

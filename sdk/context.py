@@ -208,6 +208,17 @@ class _Switchback:
         return (now - self.start_at) // self.period_ms
 
 
+def _same_slot(slot, assignment):
+    # `assignment` is the switchback slot itself or a copy of it (a released
+    # get_assignment override may copy super()'s result): copies share the
+    # slot's serving resolution object.
+    return slot is not None and assignment is not None and (
+        slot is assignment or (
+            slot.switchback_serving is not None and
+            slot.switchback_serving is
+            getattr(assignment, "switchback_serving", None)))
+
+
 class _NoSwitchbackRead:
     # Context._switchback_read until a switchback is first resolved, so a
     # context without switchbacks never creates its thread-local.
@@ -1494,10 +1505,12 @@ class Context:
 
     def peek_treatment(self, experiment_name: str):
         self.check_ready(True)
-        if getattr(self.get_assignment, "__func__", None) is not \
+        if experiment_name in self._switchback_names and \
+                getattr(self.get_assignment, "__func__", None) is not \
                 Context.get_assignment:
-            # Its own timing scope, so a peek an override makes while
-            # resolving the same experiment reads the clock afresh.
+            # A switchback peek has its own timing scope, so a peek an
+            # override makes while resolving the same experiment reads the
+            # clock afresh. Other peeks keep 0.4.0's path and cost.
             return self._override_assignment_at(experiment_name, None,
                                                 None).variant
         return self.get_assignment(experiment_name).variant
@@ -1605,7 +1618,7 @@ class Context:
             # included), for the caller to expose it at; set last, so no
             # nested read can replace it before the caller reads it.
             read.resolved = (assignment, scope[3]) \
-                if scope[2] is assignment else None
+                if _same_slot(scope[2], assignment) else None
 
     def get_variable_keys(self):
         """Map each variable key to the name of one experiment defining it.
@@ -1908,7 +1921,7 @@ class Context:
         # The reading an overridden get_assignment's lookup resolved
         # `assignment` at (see _override_assignment_at), else `default`.
         resolved = getattr(self._switchback_read, "resolved", None)
-        if resolved is not None and resolved[0] is assignment and \
+        if resolved is not None and _same_slot(resolved[0], assignment) and \
                 resolved[1] is not None:
             return resolved[1]
         return default

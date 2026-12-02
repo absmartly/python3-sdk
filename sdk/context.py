@@ -243,6 +243,15 @@ def _source(assignment):
     return slot if slot is not None else assignment
 
 
+def _switchback_slot(assignment):
+    # An override can wrap an assignment instead of copying its type.
+    # Classify the wrapper only if it still points to a real SDK slot.
+    slot = getattr(assignment, "switchback_slot", None)
+    if isinstance(slot, _SwitchbackAssignment):
+        return slot
+    return None
+
+
 class _NoSwitchbackRead:
     # Context._switchback_read until a switchback is first resolved, so a
     # context without switchbacks never creates its thread-local.
@@ -1371,8 +1380,8 @@ class Context:
             return default_value
         if expose and assignment is not None and \
                 not assignment.exposed.value and \
-                not (self._expose_at(assignment, resolved_at)
-                     if isinstance(assignment, _SwitchbackAssignment)
+                not (self._expose_switchback(assignment, resolved_at)
+                     if resolved_at is not None
                      else self._expose_winner(assignment)):
             if retry:
                 # set_unit retired the winner in between: walk it again.
@@ -1444,20 +1453,23 @@ class Context:
         # A retry of the same read keeps it, so one read resolves every
         # switchback in one period. An overridden get_assignment that passes
         # its own exposed_at to super() chooses that slot's time instead.
-        times = {}
+        resolved_at = None
         for experiment in list(experiments):
             name = experiment.data.name
+            candidate_at = None
             if name in self._switchback_names:
                 if now is None:
                     now = self.clock.millis()
                 assignment = self._assignment_at(name, None, now)
-                times[id(assignment)] = self._resolved_time(assignment, now)
+                if _switchback_slot(assignment) is not None:
+                    candidate_at = self._resolved_time(assignment, now)
             elif now is None:
                 # A refresh may make the name a switchback in between: then
                 # get_assignment's handoff resolved it, and its reading is
                 # the walk's if it is that slot's.
                 assignment = self.get_assignment(name)
-                if isinstance(assignment, _SwitchbackAssignment):
+                if type(assignment) is not Assignment and \
+                        _switchback_slot(assignment) is not None:
                     handed = self._read_time_of(assignment)
                     if handed is None:
                         # A nested read replaced the handoff's reading, or
@@ -1465,22 +1477,23 @@ class Context:
                         # time the override's own lookup chooses.
                         now = self.clock.millis()
                         assignment = self._assignment_at(name, None, now)
-                        times[id(assignment)] = self._resolved_time(
-                            assignment, now)
+                        if _switchback_slot(assignment) is not None:
+                            candidate_at = self._resolved_time(assignment, now)
                     elif getattr(self._switchback_read, "explicit", False):
                         # The candidate's own (explicit) time; the walk's
                         # shared reading is the clock's.
-                        times[id(assignment)] = handed
+                        candidate_at = handed
                         now = self.clock.millis()
                     else:
-                        now = handed
+                        now = candidate_at = handed
             else:
                 # The unit path first, through an overridden get_assignment
                 # when a subclass has one (its released signature has no
                 # switchback parameters); if a refresh turned the name into
                 # a switchback mid-read, the walk's reading still applies.
                 assignment = self._unit_first_at(name, now)
-                times[id(assignment)] = self._resolved_time(assignment, now)
+                if _switchback_slot(assignment) is not None:
+                    candidate_at = self._resolved_time(assignment, now)
             # A refresh removed the indexed experiment after the index was
             # read: neither its placeholder (id 0) nor a cached override of it
             # may win. The identity check keeps warm reads lock-free.
@@ -1494,13 +1507,12 @@ class Context:
             if assignment.assigned or assignment.overridden or \
                     assignment.rule_override:
                 winner = assignment
+                resolved_at = candidate_at
                 break
             if assignment.suppressed and suppressed_fallback is None:
                 suppressed_fallback = assignment
         else:
             winner = suppressed_fallback
-        resolved_at = times.get(id(winner), now) \
-            if isinstance(winner, _SwitchbackAssignment) else None
         # A unit added during the walk may have retired a candidate it had
         # already passed (a missing-unit loser that could now win), and a
         # refresh may have removed one that still won from its cached
@@ -1570,7 +1582,8 @@ class Context:
         # by get_assignment; _expose_at exposes it at the reading that
         # handoff took for this slot, else resolves it afresh.
         assignment = self.get_assignment(experiment_name, exposed_at=exposed_at)
-        switchback = isinstance(assignment, _SwitchbackAssignment)
+        switchback = type(assignment) is not Assignment and \
+            _switchback_slot(assignment) is not None
         if switchback and self._read_time_of(assignment) is None:
             return self._switchback_treatment(experiment_name, exposed_at)
         if (not assignment.exposed.value or assignment.holdouts_pending) and \
@@ -1659,11 +1672,14 @@ class Context:
             copied = getattr(assignment, "_copied_lookup", None)
             if copied is not None and copied[0] is scope[3]:
                 read.resolved = (assignment, copied[1])
-            elif isinstance(assignment, _SwitchbackAssignment) and \
-                    assignment in scope[2]:
-                read.resolved = (assignment, scope[2][assignment])
             else:
-                read.resolved = None
+                # A non-native wrapper points back to the slot it wrapped.
+                # Native copies must use their own scope token, not fall back
+                # to the source slot's possibly newer lookup.
+                slot = assignment if isinstance(assignment, _SwitchbackAssignment) \
+                    else _switchback_slot(assignment)
+                read.resolved = (assignment, scope[2][slot]) \
+                    if slot in scope[2] else None
 
     def get_variable_keys(self):
         """Map each variable key to the name of one experiment defining it.
@@ -2849,7 +2865,7 @@ class Context:
         # A switchback is exposed at the read that resolved it; everything
         # else goes through _expose(assignment), which subclasses may
         # override with its one-argument signature.
-        if isinstance(assignment, _SwitchbackAssignment):
+        if _switchback_slot(assignment) is not None:
             if resolved_at is None:
                 resolved_at = self._read_time_of(assignment)
             return self._expose_switchback(assignment, resolved_at)
@@ -2949,7 +2965,7 @@ class Context:
 
     def _expose_switchback(self, assignment: Assignment, resolved_at):
         source = _source(assignment)
-        if assignment.switchback_silent:
+        if source.switchback_silent:
             # No linked unit, an ineligible cluster, or no draw: the Collector
             # records nothing, so nothing is queued.
             try:
@@ -2962,7 +2978,7 @@ class Context:
             finally:
                 self.event_lock.release_write()
         exposed_at = self._switchback_exposed_at(
-            assignment, resolved_at if resolved_at is not None
+            source, resolved_at if resolved_at is not None
             else self.clock.millis())
         if getattr(self.queue_exposure, "__func__", None) is not \
                 Context.queue_exposure:
@@ -3208,7 +3224,8 @@ class Context:
         try:
             self.event_lock.acquire_write()
             self.check_not_closed()
-            if isinstance(assignment, _SwitchbackAssignment):
+            if type(assignment) is not Assignment and \
+                    _switchback_slot(assignment) is not None:
                 exposed_at = assignment.exposedAt
                 exposure = self._accept_switchback_exposure(
                     assignment, exposed_at if exposed_at is not None

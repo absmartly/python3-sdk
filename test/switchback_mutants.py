@@ -224,12 +224,12 @@ MUTANTS = [
      "            data, unit_type=unit_type)\n        assignment.rule_variant",
      "            data)\n        assignment.rule_variant"),
     ("silent-slot-exposes", CONTEXT,
-     "        if assignment.switchback_silent:\n",
-     "        if assignment.switchback_silent and False:\n"),
+     "        if source.switchback_silent:\n",
+     "        if source.switchback_silent and False:\n"),
     ("exposed-at-enqueue-time", CONTEXT,
-     "            assignment, resolved_at if resolved_at is not None\n"
+     "            source, resolved_at if resolved_at is not None\n"
      "            else self.clock.millis())",
-     "            assignment, self.clock.millis())"),
+     "            source, self.clock.millis())"),
     ("override-under-unit-type", CONTEXT,
      "                assignment.unit_type = cached_serving.unit_type or \\\n"
      "                    self._switchback_fallback_unit_type(experiment)",
@@ -364,8 +364,8 @@ MUTANTS = [
      '                if now is None:\n                    now = exposed_at if exposed_at is not None else \\\n                        self.clock.millis()\n',
      '                if now is None:\n                    now = exposed_at if exposed_at else \\\n                        self.clock.millis()\n'),
     ("resolved-zero-is-absent", CONTEXT,
-     "            assignment, resolved_at if resolved_at is not None\n",
-     "            assignment, resolved_at if resolved_at\n"),
+     "            source, resolved_at if resolved_at is not None\n",
+     "            source, resolved_at if resolved_at\n"),
     ("exposure-not-reconstructible", CONTEXT,
      "        if read_at is None or read_at == now:\n            return now",
      "        if True:\n            return now"),
@@ -699,8 +699,8 @@ MUTANTS = [
      "        return bytearray(json.dumps(event, ensure_ascii=False), "
      "encoding='utf-8')\n"),
     ("serializer-assumes-an-event", SERIALIZER,
-     "        if isinstance(event, dict):\n",
-     "        if True:\n"),
+     "        if not isinstance(publish_event, PublishEvent):\n",
+     "        if False:\n"),
     ("override-explicit-time-ignored", CONTEXT,
      "        if scope is not None and scope[0] == experiment_name and \\\n"
      "                exposed_at is None and now is None:\n",
@@ -709,15 +709,16 @@ MUTANTS = [
      "            resolved_at = self._resolved_time(assignment, now)\n",
      "            resolved_at = now\n"),
     ("walk-exposes-at-outer-reading", CONTEXT,
-     "        resolved_at = times.get(id(winner), now) \\\n",
-     "        resolved_at = now \\\n"),
+     "        resolved_at = candidate_at\n",
+     "        resolved_at = now if candidate_at is not None else None\n"),
     ("peek-shares-the-outer-scope", CONTEXT,
      "            return self._override_assignment_at(experiment_name, None,\n"
      "                                                None).variant\n",
      "            return self.get_assignment(experiment_name).variant\n"),
     ("walk-unit-branch-time-dropped", CONTEXT,
      "                assignment = self._unit_first_at(name, now)\n"
-     "                times[id(assignment)] = self._resolved_time(assignment, now)\n",
+     "                if _switchback_slot(assignment) is not None:\n"
+     "                    candidate_at = self._resolved_time(assignment, now)\n",
      "                assignment = self._unit_first_at(name, now)\n"),
     ("peek-scope-for-every-name", CONTEXT,
      "        if experiment_name in self._switchback_names and \\\n"
@@ -752,7 +753,7 @@ MUTANTS = [
      "                    elif getattr(self._switchback_read, \"explicit\", False):\n",
      "                    elif False:\n"),
     ("explicit-candidate-time-dropped", CONTEXT,
-     "                        times[id(assignment)] = handed\n",
+     "                        candidate_at = handed\n",
      ""),
     ("hook-precheck-on-the-copy", CONTEXT,
      "            try:\n"
@@ -770,9 +771,8 @@ MUTANTS = [
      "                self.event_lock.release_write()\n"
      "            view = copy.copy(assignment)\n"),
     ("rerun-handoff-time-dropped", CONTEXT,
-     "                        times[id(assignment)] = self._resolved_time(\n"
-     "                            assignment, now)\n",
-     ""),
+     "                            candidate_at = self._resolved_time(assignment, now)\n",
+     "                            pass\n"),
     ("scope-keeps-only-the-last-slot", CONTEXT,
      "                        scope[2][assignment] = now\n",
      "                        scope[2].clear()\n"

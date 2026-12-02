@@ -166,3 +166,7 @@ class NullValueSerializationTest(unittest.TestCase):
         self.assertEqual(b"null", bytes(serializer.serialize(None)))
         self.assertEqual(b'"x"', bytes(serializer.serialize("x")))
         self.assertEqual(b"[1, null]", bytes(serializer.serialize([1, None])))
+        self.assertEqual(b'{"nested": {}}', bytes(serializer.serialize(
+            {"nested": {"value": None}})))
+        self.assertEqual(b'[{}]', bytes(serializer.serialize([
+            {"value": None}])))

@@ -4438,5 +4438,62 @@ class WrappedUnitAssignmentTest(SwitchbackTestCase):
                                             self.published_exposures(context)])
 
 
+class WrappedSwitchbackAssignmentTest(SwitchbackTestCase):
+    def wrapped_context(self, **kwargs):
+        from types import SimpleNamespace
+        from sdk.context import Context
+
+        class Wrapped(Context):
+            def get_assignment(self, experiment_name, exposed_at=None):
+                slot = super().get_assignment(experiment_name, ANCHOR + 7)
+                return SimpleNamespace(**vars(slot))
+
+        self.clock.now = ANCHOR
+        return self.subclass_context(Wrapped, [switchback()], **kwargs)
+
+    def test_wrapped_switchback_reads_keep_the_resolved_period(self):
+        for api in ("get_treatment", "get_variable_value", "peek_treatment",
+                    "peek_variable_value"):
+            with self.subTest(api=api):
+                context = self.wrapped_context()
+                self.clock.now = ANCHOR + HOUR + 9
+                args = ("exp_sb",) if api.endswith("treatment") else (
+                    "sb.arm", -1)
+                arm = EXPECTED_2_ARMS[0]
+                self.assertEqual(arm, getattr(context, api)(*args))
+                expected = [] if api.startswith("peek_") else [(arm, ANCHOR + 7)]
+                self.assertEqual(expected, [(e[3], e[4]) for e in
+                                            self.published_exposures(context)])
+
+    def test_wrapped_silent_controls_do_not_publish(self):
+        for kwargs in ({"units": {}}, {"cluster_attribute": False}):
+            for api, args in (("get_treatment", ("exp_sb",)),
+                              ("get_variable_value", ("sb.arm", -1))):
+                with self.subTest(api=api, kwargs=kwargs):
+                    context = self.wrapped_context(**kwargs)
+                    getattr(context, api)(*args)
+                    context.queue_exposure(context.get_assignment("exp_sb"))
+                    self.assertEqual([], self.published_exposures(context))
+
+    def test_direct_queue_rejects_wrapped_wrong_period_and_retired_slot(self):
+        context = self.wrapped_context()
+        slot = context.get_assignment("exp_sb")
+        self.clock.now = ANCHOR + HOUR + 9
+        context.queue_exposure(slot)
+        self.assertFalse(slot.exposed.value)
+        slot.exposedAt = ANCHOR + 7
+        context.queue_exposure(slot)
+        self.assertEqual([(EXPECTED_2_ARMS[0], ANCHOR + 7)],
+                         [(e[3], e[4]) for e in
+                          self.published_exposures(context)])
+
+        context = self.wrapped_context(units={}, overrides={"exp_sb": 1})
+        slot = context.get_assignment("exp_sb")
+        context.set_unit(UNIT_TYPE, UID)
+        self.assertIs(False, context.queue_exposure(slot))
+        self.assertFalse(slot.exposed.value)
+        self.assertEqual([], self.published_exposures(context))
+
+
 if __name__ == "__main__":
     unittest.main()

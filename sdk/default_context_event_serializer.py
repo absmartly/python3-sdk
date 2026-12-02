@@ -18,6 +18,9 @@ class DefaultContextEventSerializer(ContextEventSerializer):
         # does. Caller data inside them (goal properties, attribute values)
         # is published as given, nulls included: {"amount": None} reaches
         # the collector as {"amount": null}, not {}.
+        if not isinstance(publish_event, PublishEvent):
+            return bytearray(jsons.dumps(publish_event, strip_nulls=True),
+                             encoding="utf-8")
         event = jsons.dump(publish_event)
         if isinstance(event, dict):
             event = _without_null_fields(event)
@@ -26,6 +29,4 @@ class DefaultContextEventSerializer(ContextEventSerializer):
                     event[key] = [_without_null_fields(entry)
                                   if isinstance(entry, dict) else entry
                                   for entry in entries]
-        # Anything but an event (a caller passing other data) serializes
-        # as 0.4.0 did.
         return bytearray(json.dumps(event), encoding='utf-8')

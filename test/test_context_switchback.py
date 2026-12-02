@@ -4414,5 +4414,29 @@ class Review539c735Test(SwitchbackTestCase):
                           self.published_exposures(context)])
 
 
+class WrappedUnitAssignmentTest(SwitchbackTestCase):
+    def test_released_override_can_return_a_wrapper_of_the_unit_assignment(self):
+        from types import SimpleNamespace
+        from sdk.context import Context
+
+        class Wrapped(Context):
+            def get_assignment(self, experiment_name, exposed_at=None):
+                slot = super().get_assignment(experiment_name, exposed_at)
+                return SimpleNamespace(**vars(slot))
+
+        for api in ("get_treatment", "peek_treatment",
+                    "get_variable_value", "peek_variable_value"):
+            with self.subTest(api=api):
+                self.client.published.clear()
+                context = self.subclass_context(
+                    Wrapped, [unit_twin()], overrides={"exp_unit": 1})
+                args = ("exp_unit",) if api.endswith("treatment") else (
+                    "sb.arm", -1)
+                self.assertEqual(1, getattr(context, api)(*args))
+                expected = [] if api.startswith("peek_") else [(1, ANCHOR)]
+                self.assertEqual(expected, [(e[3], e[4]) for e in
+                                            self.published_exposures(context)])
+
+
 if __name__ == "__main__":
     unittest.main()

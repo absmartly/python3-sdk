@@ -1372,7 +1372,7 @@ class Context:
         if expose and assignment is not None and \
                 not assignment.exposed.value and \
                 not (self._expose_at(assignment, resolved_at)
-                     if assignment.switchback
+                     if isinstance(assignment, _SwitchbackAssignment)
                      else self._expose_winner(assignment)):
             if retry:
                 # set_unit retired the winner in between: walk it again.
@@ -1457,7 +1457,7 @@ class Context:
                 # get_assignment's handoff resolved it, and its reading is
                 # the walk's if it is that slot's.
                 assignment = self.get_assignment(name)
-                if assignment.switchback:
+                if isinstance(assignment, _SwitchbackAssignment):
                     handed = self._read_time_of(assignment)
                     if handed is None:
                         # A nested read replaced the handoff's reading, or
@@ -1500,7 +1500,7 @@ class Context:
         else:
             winner = suppressed_fallback
         resolved_at = times.get(id(winner), now) \
-            if winner is not None and winner.switchback else None
+            if isinstance(winner, _SwitchbackAssignment) else None
         # A unit added during the walk may have retired a candidate it had
         # already passed (a missing-unit loser that could now win), and a
         # refresh may have removed one that still won from its cached
@@ -1570,11 +1570,11 @@ class Context:
         # by get_assignment; _expose_at exposes it at the reading that
         # handoff took for this slot, else resolves it afresh.
         assignment = self.get_assignment(experiment_name, exposed_at=exposed_at)
-        if assignment.switchback and \
-                self._read_time_of(assignment) is None:
+        switchback = isinstance(assignment, _SwitchbackAssignment)
+        if switchback and self._read_time_of(assignment) is None:
             return self._switchback_treatment(experiment_name, exposed_at)
         if (not assignment.exposed.value or assignment.holdouts_pending) and \
-                not (self._expose_at(assignment, None) if assignment.switchback
+                not (self._expose_at(assignment, None) if switchback
                      else self._expose(assignment)):
             for _ in range(_MAX_EXPOSURE_ATTEMPTS - 1):
                 assignment = self.get_assignment(experiment_name,
@@ -2849,7 +2849,7 @@ class Context:
         # A switchback is exposed at the read that resolved it; everything
         # else goes through _expose(assignment), which subclasses may
         # override with its one-argument signature.
-        if assignment.switchback:
+        if isinstance(assignment, _SwitchbackAssignment):
             if resolved_at is None:
                 resolved_at = self._read_time_of(assignment)
             return self._expose_switchback(assignment, resolved_at)

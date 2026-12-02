@@ -739,6 +739,11 @@ MUTANTS = [
      "                getattr(self.get_assignment",
      "        if True and \\\n"
      "                getattr(self.get_assignment"),
+    ("same-slot-by-experiment-name", CONTEXT,
+     "            slot.switchback_serving is not None and\n"
+     "            slot.switchback_serving is\n"
+     "            getattr(assignment, \"switchback_serving\", None)))\n",
+     "            slot.name == assignment.name))\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

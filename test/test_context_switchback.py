@@ -3835,6 +3835,27 @@ class Review54c09b4Test(SwitchbackTestCase):
                          [(e[1], e[3], e[4]) for e in
                           self.published_exposures(context)])
 
+    def test_override_returning_another_period_slot_exposes_at_its_reading(self):
+        # The override resolves the current slot, then another period's slot
+        # of the same experiment, and returns the first: its exposure is at
+        # the read's reading, not at the other slot's time.
+        from sdk.context import Context
+
+        class PeekThenReturn(Context):
+            def get_assignment(self, name, exposed_at=None):
+                current = super().get_assignment(name, exposed_at=exposed_at)
+                super().get_assignment(name, exposed_at=ANCHOR + 7)
+                return current
+
+        self.clock.now = ANCHOR
+        context = self.subclass_context(PeekThenReturn, [switchback()])
+        self.clock.now = ANCHOR + HOUR + 5
+        value = context.get_treatment("exp_sb")
+        self.assertEqual(EXPECTED_2_ARMS[1], value)
+        self.assertEqual([(EXPECTED_2_ARMS[1], ANCHOR + HOUR + 5)],
+                         [(e[3], e[4]) for e in
+                          self.published_exposures(context)])
+
     def test_a_stale_override_time_never_stamps_another_slot(self):
         # An override lookup of exp_a at a pinned time leaves its record;
         # a later read of exp_b must expose at its own reading.

@@ -3231,6 +3231,7 @@ class JervasionRound7Test(SwitchbackTestCase):
                   if e[1] == "exp_sb"]
         self.assertEqual(1, len(stamps))
         variant, exposed_at = stamps[0]
+        self.assertIn(exposed_at, (ANCHOR + HOUR - 1, ANCHOR + HOUR))
         self.assertEqual(value, variant)
         period = (exposed_at - ANCHOR) // HOUR
         self.assertEqual(EXPECTED_2_ARMS[period], variant)
@@ -3660,11 +3661,89 @@ class Review28ef43aTest(SwitchbackTestCase):
             self.assertEqual(1, context.peek_treatment("exp_sb"))
         self.assertEqual(1, matcher.rule_evaluations)
 
-    def test_a_non_finite_exposed_at_serves_control(self):
-        context = self.create_context([switchback()])
-        for exposed_at in (float("inf"), float("-inf"), float("nan")):
-            self.assertEqual(0, context.get_treatment(
-                "exp_sb", exposed_at=exposed_at), exposed_at)
+    def test_a_non_finite_exposed_at_serves_silent_control(self):
+        # inf, -inf and nan select no period and are no exposure time: the
+        # switchback serves control and records nothing, on every route,
+        # even where the cluster's draw (arm 1 for key "0" in period 0) or
+        # full-on would otherwise serve and expose.
+        self.assertEqual(1, draw("0", 0, 2))
+        cases = (
+            ("draw", {}, {CLUSTER_PATH: "0"}),
+            ("full-on", {"fullOnVariant": 1}, {}),
+        )
+        for label, fields, attributes in cases:
+            for exposed_at in (float("inf"), float("-inf"), float("nan")):
+                case = (label, exposed_at)
+                self.clock.now = ANCHOR + 5
+                context = self.create_context([switchback(**fields)],
+                                              attributes=attributes)
+                self.assertEqual(0, context.get_treatment(
+                    "exp_sb", exposed_at=exposed_at), case)
+                self.assertEqual(0, context.get_pending_count(), case)
+                # A unit read handed off to the switchback path too.
+                context._switchback_names = frozenset()
+                self.assertEqual(0, context.get_treatment(
+                    "exp_sb", exposed_at=exposed_at), case)
+                self.assertEqual(0, context.get_pending_count(), case)
+                # A finite time still serves the draw or full-on.
+                self.assertEqual(1, context.get_treatment(
+                    "exp_sb", exposed_at=ANCHOR + 5), case)
+                self.assertEqual(1, context.get_pending_count(), case)
+
+    def test_an_override_chooses_the_time_it_passes_to_super(self):
+        # A released get_assignment override that passes its own exposed_at
+        # to super() selects that period, and the exposure is stamped with
+        # it, whatever the clock says.
+        from sdk.context import Context
+
+        class Pinned(Context):
+            def get_assignment(self, name, exposed_at=None):
+                if exposed_at is None:
+                    exposed_at = ANCHOR + 7
+                return super().get_assignment(name, exposed_at=exposed_at)
+
+        self.assertNotEqual(EXPECTED_2_ARMS[0], EXPECTED_2_ARMS[1])
+        for api in ("get_treatment", "get_variable_value"):
+            self.client.published.clear()
+            # The cluster attribute is set before the pinned time; the read
+            # itself happens in period 1.
+            self.clock.now = ANCHOR
+            context = self.subclass_context(Pinned, [switchback()])
+            self.clock.now = ANCHOR + HOUR + 5
+            if api == "get_treatment":
+                value = context.get_treatment("exp_sb")
+            else:
+                value = context.get_variable_value("sb.arm", -1)
+            self.assertEqual(EXPECTED_2_ARMS[0], value, api)
+            self.assertEqual([(EXPECTED_2_ARMS[0], ANCHOR + 7)],
+                             [(e[3], e[4]) for e in
+                              self.published_exposures(context)], api)
+
+    def test_a_same_name_nested_peek_reads_its_own_period(self):
+        # An override resolves exp_sb just before the boundary, then peeks
+        # exp_sb just after it: the peek is its own read, in period 1; the
+        # outer read keeps period 0 for its value and its exposure.
+        from sdk.context import Context
+
+        class Nested(Context):
+            peeked = None
+
+            def get_assignment(self, name, exposed_at=None):
+                result = super().get_assignment(name, exposed_at)
+                if self.peeked is None:
+                    self.peeked = []
+                    self.clock.now = ANCHOR + HOUR
+                    self.peeked.append(self.peek_treatment(name))
+                return result
+
+        self.clock.now = ANCHOR + HOUR - 1
+        context = self.subclass_context(Nested, [switchback()])
+        value = context.get_treatment("exp_sb")
+        self.assertEqual([EXPECTED_2_ARMS[1]], context.peeked)
+        self.assertEqual(EXPECTED_2_ARMS[0], value)
+        self.assertEqual([(EXPECTED_2_ARMS[0], ANCHOR + HOUR - 1)],
+                         [(e[3], e[4]) for e in
+                          self.published_exposures(context)])
 
     def test_a_float_exposed_at_is_floored_into_its_period(self):
         context = self.create_context([switchback()])

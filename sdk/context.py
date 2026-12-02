@@ -1406,13 +1406,16 @@ class Context:
         # every later switchback in the walk resolves (and the winner is
         # exposed) at that reading; unit candidates keep their own timing.
         # A retry of the same read keeps it, so one read resolves every
-        # switchback in one period.
+        # switchback in one period. An overridden get_assignment that passes
+        # its own exposed_at to super() chooses that slot's time instead.
+        times = {}
         for experiment in list(experiments):
             name = experiment.data.name
             if name in self._switchback_names:
                 if now is None:
                     now = self.clock.millis()
                 assignment = self._assignment_at(name, None, now)
+                times[id(assignment)] = self._resolved_time(assignment, now)
             elif now is None:
                 # A refresh may make the name a switchback in between: then
                 # get_assignment's handoff resolved it, and its reading is
@@ -1429,6 +1432,7 @@ class Context:
                 # switchback parameters); if a refresh turned the name into
                 # a switchback mid-read, the walk's reading still applies.
                 assignment = self._unit_first_at(name, now)
+                times[id(assignment)] = self._resolved_time(assignment, now)
             # A refresh removed the indexed experiment after the index was
             # read: neither its placeholder (id 0) nor a cached override of it
             # may win. The identity check keeps warm reads lock-free.
@@ -1447,8 +1451,8 @@ class Context:
                 suppressed_fallback = assignment
         else:
             winner = suppressed_fallback
-        resolved_at = now if winner is not None and winner.switchback \
-            else None
+        resolved_at = times.get(id(winner), now) \
+            if winner is not None and winner.switchback else None
         # A unit added during the walk may have retired a candidate it had
         # already passed (a missing-unit loser that could now win), and a
         # refresh may have removed one that still won from its cached
@@ -1490,7 +1494,12 @@ class Context:
 
     def peek_treatment(self, experiment_name: str):
         self.check_ready(True)
-
+        if getattr(self.get_assignment, "__func__", None) is not \
+                Context.get_assignment:
+            # Its own timing scope, so a peek an override makes while
+            # resolving the same experiment reads the clock afresh.
+            return self._override_assignment_at(experiment_name, None,
+                                                None).variant
         return self.get_assignment(experiment_name).variant
 
     def get_unit_hash(self, unit_type: str, unit_uid):
@@ -1534,7 +1543,9 @@ class Context:
                 self.clock.millis()
             assignment = self._assignment_at(experiment_name, exposed_at, now,
                                              treatment=True)
-            if assignment.exposed.value or self._expose_at(assignment, now):
+            resolved_at = self._resolved_time(assignment, now)
+            if assignment.exposed.value or \
+                    self._expose_at(assignment, resolved_at):
                 break
         return assignment.variant
 
@@ -1573,18 +1584,28 @@ class Context:
         if read is _NO_SWITCHBACK_READ:
             read = self._make_switchback_read()
         previous = getattr(read, "scope", None)
-        read.scope = (experiment_name, now)
+        # [name, reading, slot resolved in this scope, its reading]
+        scope = read.scope = [experiment_name, now, None, None]
+        assignment = None
         try:
             # The released calling convention: get_treatment always passed
             # exposed_at as a keyword (None included), and variable walks and
             # peeks passed the name alone, so every override signature that
             # worked with a read API in 0.4.0 keeps working with it.
             if exposed_at is None and not treatment:
-                return self.get_assignment(experiment_name)
-            return self.get_assignment(experiment_name,
-                                       exposed_at=exposed_at)
+                assignment = self.get_assignment(experiment_name)
+            else:
+                assignment = self.get_assignment(experiment_name,
+                                                 exposed_at=exposed_at)
+            return assignment
         finally:
             read.scope = previous
+            # The reading the returned slot was resolved at in this scope
+            # (an explicit exposed_at the override passed to super()
+            # included), for the caller to expose it at; set last, so no
+            # nested read can replace it before the caller reads it.
+            read.resolved = (assignment, scope[3]) \
+                if scope[2] is assignment else None
 
     def get_variable_keys(self):
         """Map each variable key to the name of one experiment defining it.
@@ -1811,7 +1832,10 @@ class Context:
         if read is _NO_SWITCHBACK_READ:
             read = self._make_switchback_read()
         scope = getattr(read, "scope", None)
-        if scope is not None and scope[0] == experiment_name:
+        if scope is not None and scope[0] == experiment_name and \
+                exposed_at is None and now is None:
+            # The override passed no time: the outer read's reading holds.
+            # An explicit exposed_at it passed to super() chooses instead.
             now = scope[1]
         read.now = None
         read.slot = None
@@ -1846,11 +1870,28 @@ class Context:
                     # finds another slot here knows the reading is not its.
                     read.now = now
                     read.slot = assignment
+                    if scope is not None and scope[0] == experiment_name:
+                        scope[2] = assignment
+                        scope[3] = now
                     return assignment
             assignment = self._get_unit_assignment(experiment_name, exposed_at)
             if assignment is not None:
                 return assignment
             handed_off = True
+
+    @staticmethod
+    def _non_finite(value):
+        return isinstance(value, float) and not math.isfinite(value)
+
+    @staticmethod
+    def _silent_control(experiment_name):
+        # Control with nothing recorded, cached nowhere.
+        assignment = Assignment()
+        assignment.name = experiment_name
+        assignment.switchback = True
+        assignment.switchback_silent = True
+        assignment.eligible = False
+        return assignment
 
     def _stalled_handoff(self, experiment_name):
         # Neither path would resolve the name under one unchanged payload.
@@ -1861,12 +1902,16 @@ class Context:
             EventType.ERROR,
             f"Switchback routing did not settle for experiment "
             f"'{experiment_name}'; serving control")
-        assignment = Assignment()
-        assignment.name = experiment_name
-        assignment.switchback = True
-        assignment.switchback_silent = True
-        assignment.eligible = False
-        return assignment
+        return self._silent_control(experiment_name)
+
+    def _resolved_time(self, assignment, default):
+        # The reading an overridden get_assignment's lookup resolved
+        # `assignment` at (see _override_assignment_at), else `default`.
+        resolved = getattr(self._switchback_read, "resolved", None)
+        if resolved is not None and resolved[0] is assignment and \
+                resolved[1] is not None:
+            return resolved[1]
+        return default
 
     def _read_time_of(self, assignment):
         # The reading this thread's last handoff resolved `assignment` at,
@@ -2200,6 +2245,11 @@ class Context:
             if now is None:
                 now = exposed_at if exposed_at is not None else \
                     self.clock.millis()
+            if switchback is not None and self._non_finite(now):
+                # A non-finite time selects no period and cannot be an
+                # exposure time (not a JSON number): silent control, before
+                # any precedence (full-on, rules) could serve and expose.
+                return self._silent_control(experiment_name)
             if switchback is not None and (
                     epoch is None or
                     epoch.generation == switchback.generation):

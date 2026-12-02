@@ -756,6 +756,18 @@ MUTANTS = [
      "        if isinstance(event, dict) and event.get(\"attributes\"):\n"
      "            event[\"attributes\"] = jsons.dump(\n"
      "                publish_event.attributes, strip_nulls=True)\n"),
+    ("read-side-non-finite-reuses-bare-slot", CONTEXT,
+     "            if switchback is not None and not self._non_finite(now) and (\n",
+     "            if switchback is not None and (\n"),
+    ("override-uses-the-first-lookup", CONTEXT,
+     "            for slot, slot_now in reversed(scope[2]):\n",
+     "            for slot, slot_now in scope[2]:\n"),
+    ("non-finite-only-infinities", CONTEXT,
+     "        return isinstance(value, float) and not math.isfinite(value)\n",
+     "        return isinstance(value, float) and value in (math.inf, -math.inf)\n"),
+    ("non-finite-only-positive", CONTEXT,
+     "        return isinstance(value, float) and not math.isfinite(value)\n",
+     "        return isinstance(value, float) and (value != value or value > 0 and not math.isfinite(value))\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

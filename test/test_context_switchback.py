@@ -4,6 +4,7 @@ sdk/ContextSwitchbackTest.java, merged in java-sdk#15). The rules are in the
 Java SDK's SWITCHBACK.md.
 """
 import json
+import math
 import sys
 import threading
 import time
@@ -3916,6 +3917,62 @@ class Review54c09b4Test(SwitchbackTestCase):
         self.assertEqual([1], done)
         self.assertEqual(0, value)
         self.assertEqual(0, context.get_pending_count())
+
+    def test_a_non_finite_time_never_reuses_a_cached_bare_slot(self):
+        # A pending or unservable schedule caches its slot under the bare
+        # name, the key a non-finite time maps to: a later non-finite read
+        # must still serve silent control and queue nothing.
+        cases = (
+            ("pending full-on", {"fullOnVariant": 1}, ANCHOR - 5, {}),
+            ("unservable full-on",
+             {"fullOnVariant": 1, "switchbackPeriodMs": 0}, ANCHOR + 5, {}),
+            ("pending override", {}, ANCHOR - 5, {"exp_sb": 1}),
+        )
+        for label, fields, now, overrides in cases:
+            for value in (math.inf, -math.inf, math.nan):
+                case = (label, value)
+                self.clock.now = now
+                context = self.create_context([switchback(**fields)],
+                                              overrides=overrides)
+                self.assertEqual(1, context.peek_treatment("exp_sb"), case)
+                self.assertEqual(0, context.get_treatment(
+                    "exp_sb", exposed_at=value), case)
+                self.assertEqual(0, context.get_pending_count(), case)
+
+    def test_an_override_with_a_non_finite_time_queues_nothing(self):
+        # Through a get_assignment override too, for each non-finite value.
+        from sdk.context import Context
+
+        class Pass(Context):
+            def get_assignment(self, name, exposed_at=None):
+                return super().get_assignment(name, exposed_at=exposed_at)
+
+        for value in (math.inf, -math.inf, math.nan):
+            self.clock.now = ANCHOR + 5
+            context = self.subclass_context(Pass, [switchback()],
+                                            overrides={"exp_sb": 1})
+            self.assertEqual(0, context.get_treatment(
+                "exp_sb", exposed_at=value), value)
+            self.assertEqual(0, context.get_pending_count(), value)
+
+    def test_the_last_lookup_of_the_returned_slot_sets_its_time(self):
+        # Two lookups of the same period slot at different times: the one
+        # that produced the returned result is the latest, so its time
+        # stamps the exposure.
+        from sdk.context import Context
+
+        class Twice(Context):
+            def get_assignment(self, name, exposed_at=None):
+                super().get_assignment(name, exposed_at=ANCHOR + 7)
+                return super().get_assignment(name, exposed_at=ANCHOR + 9)
+
+        self.clock.now = ANCHOR
+        context = self.subclass_context(Twice, [switchback()])
+        self.clock.now = ANCHOR + HOUR + 5
+        self.assertEqual(EXPECTED_2_ARMS[0], context.get_treatment("exp_sb"))
+        self.assertEqual([(EXPECTED_2_ARMS[0], ANCHOR + 9)],
+                         [(e[3], e[4]) for e in
+                          self.published_exposures(context)])
 
     def test_a_stale_override_time_never_stamps_another_slot(self):
         # An override lookup of exp_a at a pinned time leaves its record;

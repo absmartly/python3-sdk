@@ -2261,9 +2261,12 @@ class Context:
             if now is None:
                 now = exposed_at if exposed_at is not None else \
                     self.clock.millis()
-            if switchback is not None and (
+            if switchback is not None and not self._non_finite(now) and (
                     epoch is None or
                     epoch.generation == switchback.generation):
+                # A non-finite time maps to the bare-name key a pending or
+                # unservable schedule caches under, so it never reuses a
+                # cached slot; the write side serves it silent control.
                 cached = self.assignment_cache.get(_switchback_slot_key(
                     experiment_name, switchback.period(now)))
                 if cached is not None and self._switchback_slot_current(
@@ -2290,7 +2293,7 @@ class Context:
                 # exposure time (not a JSON number): silent control, before
                 # any precedence (full-on, rules) could serve and expose.
                 # Checked under the write lock, against the installed
-                # definition. (On the read side it selects no cached slot.)
+                # definition, before the cache recheck.
                 return self._silent_control(experiment_name)
 
             period = switchback.period(now)

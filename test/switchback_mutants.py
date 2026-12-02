@@ -54,10 +54,7 @@ def analysis_field(name):
 # refresh always invalidates the walk, which then retries at its kept
 # reading: the slot resolved at the later reading is neither returned nor
 # exposed. test_walk_double_handoff_after_a_switchback_keeps_the_reading
-# pins the result. Also not probed: dropping `slot is assignment` from
-# _override_assignment_at's token match. The slot itself then falls through
-# to the switchback_slot fallback, which picks the same entry: this scope's
-# latest lookup of that slot.
+# pins the result.
 MUTANTS = [
     # Cluster order and serving unit.
     ("cluster-order-sorted", SERVING,
@@ -727,11 +724,6 @@ MUTANTS = [
      "                getattr(self.get_assignment",
      "        if True and \\\n"
      "                getattr(self.get_assignment"),
-    ('override-keeps-only-the-last-lookup', CONTEXT,
-     '            for slot, slot_now, token in reversed(scope[2]):\n'
-     '                # The slot itself takes its latest lookup; a copy takes the\n',
-     '            for slot, slot_now, token in scope[2][-1:]:\n'
-     '                # The slot itself takes its latest lookup; a copy takes the\n'),
     ("non-finite-time-served", CONTEXT,
      "            if self._non_finite(now):\n"
      "                # A non-finite time selects no period and cannot be an\n",
@@ -746,11 +738,6 @@ MUTANTS = [
     ("read-side-non-finite-reuses-bare-slot", CONTEXT,
      "            if switchback is not None and not self._non_finite(now) and (\n",
      "            if switchback is not None and (\n"),
-    ('override-uses-the-first-lookup', CONTEXT,
-     '            for slot, slot_now, token in reversed(scope[2]):\n'
-     '                # The slot itself takes its latest lookup; a copy takes the\n',
-     '            for slot, slot_now, token in scope[2]:\n'
-     '                # The slot itself takes its latest lookup; a copy takes the\n'),
     ("non-finite-only-infinities", CONTEXT,
      "        return isinstance(value, float) and not math.isfinite(value)\n",
      "        return isinstance(value, float) and value in (math.inf, -math.inf)\n"),
@@ -786,30 +773,31 @@ MUTANTS = [
      "                        times[id(assignment)] = self._resolved_time(\n"
      "                            assignment, now)\n",
      ""),
-    ("copy-loses-the-chosen-time", CONTEXT,
-     "                if slot is assignment or \\\n"
-     "                        getattr(assignment, \"switchback_lookup\", None) \\\n"
-     "                        is token:\n",
-     "                if slot is assignment:\n"),
-    ("copy-takes-any-lookup-of-its-slot", CONTEXT,
-     "                if slot is assignment or \\\n"
-     "                        getattr(assignment, \"switchback_lookup\", None) \\\n"
-     "                        is token:\n",
-     "                if slot is assignment or \\\n"
-     "                        getattr(assignment, \"switchback_slot\", None) \\\n"
-     "                        is slot:\n"),
-    ("lookup-token-not-stamped", CONTEXT,
-     "                        assignment.switchback_lookup = token\n",
-     ""),
-    ("restamped-copy-has-no-fallback", CONTEXT,
-     "                source = getattr(assignment, \"switchback_slot\", None)\n",
-     "                source = None\n"),
+    ("scope-keeps-only-the-last-slot", CONTEXT,
+     "                        scope[2][assignment] = now\n",
+     "                        scope[2].clear()\n"
+     "                        scope[2][assignment] = now\n"),
+    ("scope-keeps-first-time-per-slot", CONTEXT,
+     "                        scope[2][assignment] = now\n",
+     "                        scope[2].setdefault(assignment, now)\n"),
+    ("copy-does-not-capture-time", CONTEXT,
+     "                clone._copied_lookup = (scope[3], scope[2][self])\n",
+     "                pass\n"),
+    ("copy-ignores-scope", CONTEXT,
+     "            if copied is not None and copied[0] is scope[3]:\n",
+     "            if copied is not None:\n"),
     ("only-timed-lookups-recorded", CONTEXT,
      "                    if scope is not None and scope[0] == experiment_name:\n"
-     "                        token = object()\n",
+     "                        assignment._lookup_read = read\n",
      "                    if scope is not None and scope[0] == experiment_name"
      " and \\\n                            exposed_at is not None:\n"
-     "                        token = object()\n"),
+     "                        assignment._lookup_read = read\n"),
+    ("queue-accepts-silent-switchback", CONTEXT,
+     "                assignment.switchback_silent or self._non_finite(exposed_at)):\n",
+     "                self._non_finite(exposed_at)):\n"),
+    ("queue-accepts-non-finite-switchback-time", CONTEXT,
+     "                assignment.switchback_silent or self._non_finite(exposed_at)):\n",
+     "                assignment.switchback_silent):\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

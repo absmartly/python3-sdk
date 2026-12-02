@@ -70,9 +70,6 @@ class Assignment:
     # may return one) keeps pointing at it, so the copy is matched to its
     # slot and sees the slot's retirement.
     switchback_slot = None
-    # The override lookup that last returned this slot; a shallow copy keeps
-    # the token of the lookup it was copied after.
-    switchback_lookup = None
 
     def __init__(self):
         self.id: Optional[int] = 0
@@ -121,6 +118,25 @@ class Assignment:
         # Set once every pinned arm is exposed; pinned arms never change,
         # so it is never cleared (see Context._expose_holdouts).
         self.holdouts_exposed: bool = False
+
+
+class _SwitchbackAssignment(Assignment):
+    # The context shares this threading.local across its slots and threads.
+    # Only the scope token and time are retained on a copy.
+    _lookup_read = None
+    _copied_lookup = None
+
+    def __copy__(self):
+        clone = object.__new__(type(self))
+        clone.__dict__.update(self.__dict__)
+        # Only original switchback slots consult the active scope. A copy of
+        # a copy keeps its snapshot, including when a later lookup of the
+        # same slot has changed the scope's reading.
+        if self.switchback_slot is self:
+            scope = getattr(self._lookup_read, "scope", None)
+            if scope is not None and self in scope[2]:
+                clone._copied_lookup = (scope[3], scope[2][self])
+        return clone
 
 
 class ExperimentVariables:
@@ -1616,8 +1632,8 @@ class Context:
         if read is _NO_SWITCHBACK_READ:
             read = self._make_switchback_read()
         previous = getattr(read, "scope", None)
-        # [name, reading, [(slot resolved in this scope, its reading)...]]
-        scope = read.scope = [experiment_name, now, []]
+        # [name, walk reading, {slot: its latest time}, copy scope token]
+        scope = read.scope = [experiment_name, now, {}, object()]
         assignment = None
         try:
             # The released calling convention: get_treatment always passed
@@ -1637,26 +1653,14 @@ class Context:
             # produced it (an explicit exposed_at it passed included), for
             # the caller to expose it at; set last, so no nested read can
             # replace it before the caller reads it.
-            read.resolved = None
-            for slot, slot_now, token in reversed(scope[2]):
-                # The slot itself takes its latest lookup; a copy takes the
-                # lookup it was copied after (the token it kept).
-                if slot is assignment or \
-                        getattr(assignment, "switchback_lookup", None) \
-                        is token:
-                    read.resolved = (assignment, slot_now)
-                    break
+            copied = getattr(assignment, "_copied_lookup", None)
+            if copied is not None and copied[0] is scope[3]:
+                read.resolved = (assignment, copied[1])
+            elif isinstance(assignment, _SwitchbackAssignment) and \
+                    assignment in scope[2]:
+                read.resolved = (assignment, scope[2][assignment])
             else:
-                # The token is the slot's latest stamp, so another thread's
-                # (or a nested read's) lookup of the same slot before the
-                # copy was taken replaced it: the copy takes this scope's
-                # latest lookup of the slot it was copied from.
-                source = getattr(assignment, "switchback_slot", None)
-                for slot, slot_now, token in reversed(scope[2]):
-                    if source is not None and \
-                            slot.switchback_slot is source:
-                        read.resolved = (assignment, slot_now)
-                        break
+                read.resolved = None
 
     def get_variable_keys(self):
         """Map each variable key to the name of one experiment defining it.
@@ -1926,9 +1930,8 @@ class Context:
                     # governs this slot only, never a shared walk reading.
                     read.explicit = exposed_at is not None
                     if scope is not None and scope[0] == experiment_name:
-                        token = object()
-                        assignment.switchback_lookup = token
-                        scope[2].append((assignment, now, token))
+                        assignment._lookup_read = read
+                        scope[2][assignment] = now
                     return assignment
             assignment = self._get_unit_assignment(experiment_name, exposed_at)
             if assignment is not None:
@@ -1942,9 +1945,10 @@ class Context:
     @staticmethod
     def _silent_control(experiment_name):
         # Control with nothing recorded, cached nowhere.
-        assignment = Assignment()
+        assignment = _SwitchbackAssignment()
         assignment.name = experiment_name
         assignment.switchback = True
+        assignment.switchback_slot = assignment
         assignment.switchback_silent = True
         assignment.eligible = False
         return assignment
@@ -2346,7 +2350,7 @@ class Context:
                 return cached
 
             data = experiment.data
-            assignment = Assignment()
+            assignment = _SwitchbackAssignment()
             assignment.name = experiment_name
             assignment.eligible = True
             assignment.data_failed = failed
@@ -3168,6 +3172,9 @@ class Context:
             return None
         if getattr(_source(assignment), "retired", False):
             return False
+        if getattr(assignment, "switchback", False) and (
+                assignment.switchback_silent or self._non_finite(exposed_at)):
+            return None
         if not assignment.exposed.compare_and_set(False, True):
             return None
         exposure = Exposure()

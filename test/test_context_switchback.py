@@ -4191,55 +4191,114 @@ class ReviewD9d2323Test(SwitchbackTestCase):
 
 
 class Review6282e33Test(SwitchbackTestCase):
-    def test_another_lookup_of_the_slot_keeps_the_overrides_time(self):
-        # The override pins exp_sb at +7 (period 0) while the clock is in
-        # period 1; between super() and its return, a nested peek or another
-        # thread's peek (joined) looks the same slot up at the clock. The
-        # exposure, of the slot or of a copy of it, is at +7.
+    def test_a_copy_keeps_its_scoped_time_across_other_lookups(self):
         import copy
         from sdk.context import Context
 
         class Pin(Context):
-            copying = False
-            mode = None
             inner = False
 
             def get_assignment(self, name, exposed_at=None):
-                if exposed_at is None:
-                    exposed_at = ANCHOR + 7
-                result = super().get_assignment(name, exposed_at=exposed_at)
-                if not self.inner:
-                    self.inner = True
-                    try:
-                        if self.mode == "nested":
-                            self.peek_treatment(name)
-                        else:
-                            other = threading.Thread(
-                                target=self.peek_treatment, args=(name,))
-                            other.start()
-                            other.join()
-                    finally:
-                        self.inner = False
-                return copy.copy(result) if self.copying else result
+                if self.inner:
+                    return super().get_assignment(name, exposed_at=ANCHOR + 15)
+                result = super().get_assignment(name, exposed_at=ANCHOR + 7)
+                if self.order == "before_copy":
+                    super().get_assignment(name, exposed_at=ANCHOR + 20)
+                self.inner = True
+                try:
+                    if self.mode == "nested":
+                        self.peek_treatment(name)
+                    else:
+                        outcome = Future()
+
+                        def peek():
+                            try:
+                                outcome.set_result(self.peek_treatment(name))
+                            except BaseException as error:
+                                outcome.set_exception(error)
+
+                        worker = threading.Thread(target=peek, daemon=True)
+                        worker.start()
+                        worker.join(timeout=5)
+                        outcome.result(timeout=0)
+                finally:
+                    self.inner = False
+                saved = result if self.order == "original" else copy.copy(result)
+                if self.order in ("original", "after_copy", "copy_again"):
+                    super().get_assignment(name, exposed_at=ANCHOR + 20)
+                elif self.order == "other_slot":
+                    super().get_assignment(name, exposed_at=ANCHOR + HOUR + 9)
+                return copy.copy(saved) if self.order == "copy_again" else saved
 
         for mode in ("nested", "thread"):
-            for copying in (False, True):
+            for order, expected in (("original", 20), ("before_copy", 20),
+                                    ("after_copy", 7), ("copy_again", 7),
+                                    ("other_slot", 7)):
                 for api in ("get_treatment", "get_variable_value"):
-                    case = (mode, copying, api)
-                    self.client.published.clear()
-                    self.clock.now = ANCHOR
-                    context = self.subclass_context(Pin, [switchback()])
-                    context.mode, context.copying = mode, copying
-                    self.clock.now = ANCHOR + HOUR + 5
-                    if api == "get_treatment":
-                        value = context.get_treatment("exp_sb")
-                    else:
-                        value = context.get_variable_value("sb.arm", -1)
-                    self.assertEqual(EXPECTED_2_ARMS[0], value, case)
-                    self.assertEqual(
-                        [("exp_sb", EXPECTED_2_ARMS[0], ANCHOR + 7)],
-                        [(e[1], e[3], e[4]) for e in
-                         self.published_exposures(context)], case)
+                    with self.subTest(mode=mode, order=order, api=api):
+                        self.client.published.clear()
+                        self.clock.now = ANCHOR
+                        context = self.subclass_context(Pin, [switchback()])
+                        context.mode, context.order = mode, order
+                        self.clock.now = ANCHOR + HOUR + 5
+                        if api == "get_treatment":
+                            value = context.get_treatment("exp_sb")
+                        else:
+                            value = context.get_variable_value("sb.arm", -1)
+                        self.assertEqual(EXPECTED_2_ARMS[0], value)
+                        self.assertEqual(
+                            [("exp_sb", EXPECTED_2_ARMS[0], ANCHOR + expected)],
+                            [(e[1], e[3], e[4]) for e in
+                             self.published_exposures(context)])
+
+    def test_a_saved_copy_does_not_transfer_time_to_a_later_read(self):
+        import copy
+        from sdk.context import Context
+
+        class Save(Context):
+            saved = None
+
+            def get_assignment(self, name, exposed_at=None):
+                if self.saved is None:
+                    self.saved = copy.copy(super().get_assignment(
+                        name, exposed_at=ANCHOR + 7))
+                return self.saved
+
+        self.clock.now = ANCHOR + 7
+        context = self.subclass_context(Save, [switchback()])
+        context.peek_treatment("exp_sb")
+        self.clock.now = ANCHOR + 9
+        context.get_treatment("exp_sb")
+        self.assertEqual([(EXPECTED_2_ARMS[0], ANCHOR + 9)],
+                         [(e[3], e[4]) for e in
+                          self.published_exposures(context)])
+
+    def test_direct_queue_rejects_silent_switchback_assignments(self):
+        self.clock.now = ANCHOR + 7
+        context = self.create_context([switchback()])
+        for now in (ANCHOR - 1, math.inf, -math.inf, math.nan):
+            with self.subTest(now=now):
+                control = context.get_assignment("exp_sb", exposed_at=now)
+                self.assertTrue(control.switchback_silent)
+                context.queue_exposure(control)
+                self.assertFalse(control.exposed.value)
+        self.assertEqual([], self.published_exposures(context))
+
+    def test_direct_queue_rejects_non_finite_switchback_exposure_times(self):
+        self.clock.now = ANCHOR + 7
+        context = self.create_context([switchback()])
+        slot = context.get_assignment("exp_sb")
+        self.assertFalse(slot.switchback_silent)
+        for now in (math.inf, -math.inf, math.nan):
+            with self.subTest(now=now):
+                slot.exposedAt = now
+                context.queue_exposure(slot)
+                self.assertFalse(slot.exposed.value)
+        slot.exposedAt = ANCHOR + 9
+        context.queue_exposure(slot)
+        self.assertEqual([(EXPECTED_2_ARMS[0], ANCHOR + 9)],
+                         [(e[3], e[4]) for e in
+                          self.published_exposures(context)])
 
     def test_the_overrides_last_lookup_without_a_time_sets_the_time(self):
         # The override looks the slot up at +HOUR+9, then again without a

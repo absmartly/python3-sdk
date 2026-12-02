@@ -312,8 +312,8 @@ class SwitchbackAttributePathTest(unittest.TestCase):
 
     def test_values_are_read_through_their_published_json_encoding(self):
         path = SwitchbackAttributePath.parse_supported("geo/city")
-        # Tuples encode as arrays; a None entry in a map is stripped, as the
-        # SDK publishes it; a whole float stays a float.
+        # Tuples encode as arrays; a None entry in a map is published as
+        # null and gives no value; a whole float stays a float.
         self.assertEqual("Porto", SwitchbackAttributePath.parse_supported(
             "items/1/city").resolve_attribute(
                 ({"city": "Lisbon"}, {"city": "Porto"})))

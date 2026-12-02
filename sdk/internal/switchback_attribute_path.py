@@ -63,7 +63,7 @@ class SwitchbackAttributePath:
     def resolve_attribute(self, root_value):
         """Resolves the path below root_key() in an attribute value, read as
         the Collector reads it: the value's JSON encoding as this SDK
-        publishes it (jsons, nulls stripped), decoded into dict, list, str,
+        publishes it (jsons, nulls kept), decoded into dict, list, str,
         bool, int or float. None when the value has no JSON encoding,
         contains a cycle, or nests containers deeper than 64."""
         if root_value is None:
@@ -80,8 +80,7 @@ class SwitchbackAttributePath:
                         "nested deeper than %d or larger than %d containers",
                         self.root_key(), _MAX_DEPTH, _MAX_VISITS)
                     return None
-                decoded = json.loads(jsons.dumps(root_value,
-                                                 strip_nulls=True))
+                decoded = json.loads(jsons.dumps(root_value))
             except Exception as e:
                 logger.warning(
                     "Switchback cluster attribute '%s' cannot be encoded as "

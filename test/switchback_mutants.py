@@ -13,12 +13,14 @@ import tempfile
 
 REPO = pathlib.Path(__file__).resolve().parent.parent
 TESTS = ["test.test_switchback_assigner", "test.test_context_switchback",
-         "test.test_context_switchback_cluster"]
+         "test.test_context_switchback_cluster",
+         "test.test_default_context_event_serializer"]
 CONTEXT = "sdk/context.py"
 SERVING = "sdk/internal/switchback_serving.py"
 KEYS = "sdk/internal/switchback_cluster_keys.py"
 PATH = "sdk/internal/switchback_attribute_path.py"
 ASSIGNER = "sdk/internal/switchback_assigner.py"
+SERIALIZER = "sdk/default_context_event_serializer.py"
 DRAW = ("        assignment.variant = switchback_assigner.assign(\n"
         "            serving.cluster_key, period,"
         " experiment.switchback.seed,\n"
@@ -681,6 +683,19 @@ MUTANTS = [
     ("non-finite-exposed-at-floored", CONTEXT,
      "        if isinstance(now, float) and math.isfinite(now):\n",
      "        if isinstance(now, float):\n"),
+    # Publish serializer: only event-level null fields are left out.
+    ("serializer-strips-caller-nulls", SERIALIZER,
+     "        event = _without_null_fields(jsons.dump(publish_event))\n",
+     "        event = _without_null_fields(jsons.dump(publish_event,\n"
+     "                                                strip_nulls=True))\n"),
+    ("serializer-keeps-entry-null-fields", SERIALIZER,
+     "                event[key] = [_without_null_fields(entry)\n"
+     "                              if isinstance(entry, dict) else entry\n"
+     "                              for entry in entries]\n",
+     "                pass\n"),
+    ("serializer-keeps-event-null-fields", SERIALIZER,
+     "        event = _without_null_fields(jsons.dump(publish_event))\n",
+     "        event = jsons.dump(publish_event)\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

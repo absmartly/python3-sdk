@@ -88,3 +88,60 @@ class ContextDataDeserializerTest(unittest.TestCase):
         serializer = DefaultContextEventSerializer()
         result = serializer.serialize(event)
         self.assertTrue("pAE3a1i5Drs5mKRNq56adA" in str(result, "utf-8"))
+
+
+class NullValueSerializationTest(unittest.TestCase):
+    """Nulls: the event's own null fields are left out, as the Java SDK's
+    @JsonInclude(NON_NULL) does; caller data keeps its nulls."""
+
+    def serialize(self, event):
+        import json
+        return json.loads(bytes(
+            DefaultContextEventSerializer().serialize(event)).decode("utf-8"))
+
+    def test_nulls_inside_goal_properties_and_attribute_values_are_kept(self):
+        event = PublishEvent()
+        event.publishedAt = 1
+        goal = GoalAchievement()
+        goal.name = "purchase"
+        goal.achievedAt = 2
+        goal.properties = {"amount": None, "order": {"coupon": None},
+                           "items": [None, 1]}
+        event.goals = [goal]
+        attribute = Attribute()
+        attribute.name = "profile"
+        attribute.value = {"city": None, "tags": [None]}
+        attribute.setAt = 3
+        event.attributes = [attribute]
+        body = self.serialize(event)
+        self.assertEqual({"amount": None, "order": {"coupon": None},
+                          "items": [None, 1]}, body["goals"][0]["properties"])
+        self.assertEqual({"city": None, "tags": [None]},
+                         body["attributes"][0]["value"])
+
+    def test_null_fields_of_the_event_and_its_entries_are_left_out(self):
+        event = PublishEvent()
+        event.publishedAt = 1
+        event.units = None
+        event.exposures = None
+        goal = GoalAchievement()
+        goal.name = "purchase"
+        goal.achievedAt = 2
+        goal.properties = None
+        event.goals = [goal]
+        attribute = Attribute()
+        attribute.name = "cleared"
+        attribute.value = None
+        attribute.setAt = 3
+        event.attributes = [attribute]
+        unit = Unit()
+        unit.type = "session_id"
+        unit.uid = None
+        event.units = [unit]
+        body = self.serialize(event)
+        self.assertNotIn("exposures", body)
+        self.assertEqual({"name": "purchase", "achievedAt": 2},
+                         body["goals"][0])
+        self.assertEqual({"name": "cleared", "setAt": 3},
+                         body["attributes"][0])
+        self.assertEqual({"type": "session_id"}, body["units"][0])

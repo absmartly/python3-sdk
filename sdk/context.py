@@ -70,6 +70,9 @@ class Assignment:
     # may return one) keeps pointing at it, so the copy is matched to its
     # slot and sees the slot's retirement.
     switchback_slot = None
+    # The override lookup that last returned this slot; a shallow copy keeps
+    # the token of the lookup it was copied after.
+    switchback_lookup = None
 
     def __init__(self):
         self.id: Optional[int] = 0
@@ -210,18 +213,6 @@ class _Switchback:
                 not isinstance(now, int) or now < self.start_at:
             return None
         return (now - self.start_at) // self.period_ms
-
-
-def _same_slot(slot, assignment):
-    # `assignment` is the switchback slot itself or a copy of it (a released
-    # get_assignment override may copy super()'s result). Distinct slots of
-    # one period (a replacement after an audience change) share a serving
-    # resolution, so only the slot's own identity tells them apart.
-    return slot is not None and assignment is not None and (
-        slot is assignment or
-        (slot.switchback_slot is not None and
-         getattr(assignment, "switchback_slot", None) is
-         slot.switchback_slot))
 
 
 def _source(assignment):
@@ -1647,8 +1638,12 @@ class Context:
             # the caller to expose it at; set last, so no nested read can
             # replace it before the caller reads it.
             read.resolved = None
-            for slot, slot_now in reversed(scope[2]):
-                if _same_slot(slot, assignment):
+            for slot, slot_now, token in reversed(scope[2]):
+                # The slot itself takes its latest lookup; a copy takes the
+                # lookup it was copied after (the token it kept).
+                if slot is assignment or \
+                        getattr(assignment, "switchback_lookup", None) \
+                        is token:
                     read.resolved = (assignment, slot_now)
                     break
 
@@ -1920,7 +1915,9 @@ class Context:
                     # governs this slot only, never a shared walk reading.
                     read.explicit = exposed_at is not None
                     if scope is not None and scope[0] == experiment_name:
-                        scope[2].append((assignment, now))
+                        token = object()
+                        assignment.switchback_lookup = token
+                        scope[2].append((assignment, now, token))
                     return assignment
             assignment = self._get_unit_assignment(experiment_name, exposed_at)
             if assignment is not None:
@@ -1956,7 +1953,7 @@ class Context:
         # The reading an overridden get_assignment's lookup resolved
         # `assignment` at (see _override_assignment_at), else `default`.
         resolved = getattr(self._switchback_read, "resolved", None)
-        if resolved is not None and _same_slot(resolved[0], assignment) and \
+        if resolved is not None and resolved[0] is assignment and \
                 resolved[1] is not None:
             return resolved[1]
         return default

@@ -719,22 +719,14 @@ MUTANTS = [
      "                assignment = self._unit_first_at(name, now)\n"
      "                times[id(assignment)] = self._resolved_time(assignment, now)\n",
      "                assignment = self._unit_first_at(name, now)\n"),
-    ('copy-loses-the-chosen-time', CONTEXT,
-     '        slot is assignment or\n        (slot.switchback_slot is not None and\n',
-     '        slot is assignment or False and\n        (slot.switchback_slot is not None and\n'),
     ("peek-scope-for-every-name", CONTEXT,
      "        if experiment_name in self._switchback_names and \\\n"
      "                getattr(self.get_assignment",
      "        if True and \\\n"
      "                getattr(self.get_assignment"),
-    ("same-slot-by-experiment-name", CONTEXT,
-     "        (slot.switchback_slot is not None and\n"
-     "         getattr(assignment, \"switchback_slot\", None) is\n"
-     "         slot.switchback_slot))\n",
-     "        (slot.name == assignment.name))\n"),
-    ("override-keeps-only-the-last-lookup", CONTEXT,
-     "            for slot, slot_now in reversed(scope[2]):\n",
-     "            for slot, slot_now in scope[2][-1:]:\n"),
+    ('override-keeps-only-the-last-lookup', CONTEXT,
+     '            for slot, slot_now, token in reversed(scope[2]):\n',
+     '            for slot, slot_now, token in scope[2][-1:]:\n'),
     ("non-finite-time-served", CONTEXT,
      "            if self._non_finite(now):\n"
      "                # A non-finite time selects no period and cannot be an\n",
@@ -749,22 +741,15 @@ MUTANTS = [
     ("read-side-non-finite-reuses-bare-slot", CONTEXT,
      "            if switchback is not None and not self._non_finite(now) and (\n",
      "            if switchback is not None and (\n"),
-    ("override-uses-the-first-lookup", CONTEXT,
-     "            for slot, slot_now in reversed(scope[2]):\n",
-     "            for slot, slot_now in scope[2]:\n"),
+    ('override-uses-the-first-lookup', CONTEXT,
+     '            for slot, slot_now, token in reversed(scope[2]):\n',
+     '            for slot, slot_now, token in scope[2]:\n'),
     ("non-finite-only-infinities", CONTEXT,
      "        return isinstance(value, float) and not math.isfinite(value)\n",
      "        return isinstance(value, float) and value in (math.inf, -math.inf)\n"),
     ("non-finite-only-positive", CONTEXT,
      "        return isinstance(value, float) and not math.isfinite(value)\n",
      "        return isinstance(value, float) and (value != value or value > 0 and not math.isfinite(value))\n"),
-    ("same-slot-by-serving", CONTEXT,
-     "        (slot.switchback_slot is not None and\n"
-     "         getattr(assignment, \"switchback_slot\", None) is\n"
-     "         slot.switchback_slot))\n",
-     "        (slot.switchback_serving is not None and\n"
-     "         getattr(assignment, \"switchback_serving\", None) is\n"
-     "         slot.switchback_serving))\n"),
     ("copy-ignores-slot-retirement", CONTEXT,
      "    slot = getattr(assignment, \"switchback_slot\", None)\n"
      "    return slot if slot is not None else assignment\n",
@@ -793,6 +778,21 @@ MUTANTS = [
     ("rerun-handoff-time-dropped", CONTEXT,
      "                        times[id(assignment)] = self._resolved_time(\n"
      "                            assignment, now)\n",
+     ""),
+    ("copy-loses-the-chosen-time", CONTEXT,
+     "                if slot is assignment or \\\n"
+     "                        getattr(assignment, \"switchback_lookup\", None) \\\n"
+     "                        is token:\n",
+     "                if slot is assignment:\n"),
+    ("copy-takes-any-lookup-of-its-slot", CONTEXT,
+     "                if slot is assignment or \\\n"
+     "                        getattr(assignment, \"switchback_lookup\", None) \\\n"
+     "                        is token:\n",
+     "                if slot is assignment or \\\n"
+     "                        getattr(assignment, \"switchback_slot\", None) \\\n"
+     "                        is slot:\n"),
+    ("lookup-token-not-stamped", CONTEXT,
+     "                        assignment.switchback_lookup = token\n",
      ""),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",

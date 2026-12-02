@@ -4122,6 +4122,39 @@ class ReviewD9d2323Test(SwitchbackTestCase):
                                  [(e[1], e[3], e[4]) for e in
                                   self.published_exposures(context)], case)
 
+    def test_a_copy_of_an_earlier_lookup_keeps_that_lookups_time(self):
+        # The override copies the slot after looking it up at +7, looks the
+        # same slot up again at +9, and returns the copy: the copy is
+        # exposed at +7. Returning the slot itself exposes at +9.
+        import copy
+        from sdk.context import Context
+
+        class EarlierCopy(Context):
+            copying = True
+
+            def get_assignment(self, name, exposed_at=None):
+                first = super().get_assignment(name, exposed_at=ANCHOR + 7)
+                saved = copy.copy(first) if self.copying else first
+                super().get_assignment(name, exposed_at=ANCHOR + 9)
+                return saved
+
+        for copying, expected in ((True, ANCHOR + 7), (False, ANCHOR + 9)):
+            for api in ("get_treatment", "get_variable_value"):
+                case = (copying, api)
+                self.client.published.clear()
+                self.clock.now = ANCHOR
+                context = self.subclass_context(EarlierCopy, [switchback()])
+                context.copying = copying
+                self.clock.now = ANCHOR + HOUR + 5
+                if api == "get_treatment":
+                    value = context.get_treatment("exp_sb")
+                else:
+                    value = context.get_variable_value("sb.arm", -1)
+                self.assertEqual(EXPECTED_2_ARMS[0], value, case)
+                self.assertEqual([(EXPECTED_2_ARMS[0], expected)],
+                                 [(e[3], e[4]) for e in
+                                  self.published_exposures(context)], case)
+
     def test_a_hook_is_never_offered_a_copy_of_a_retired_slot(self):
         # The override copies super()'s no-linked-unit override slot, then
         # set_unit retires the slot, and it returns the copy: a recording

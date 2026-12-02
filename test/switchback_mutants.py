@@ -725,9 +725,6 @@ MUTANTS = [
      "            return self._override_assignment_at(experiment_name, None,\n"
      "                                                None).variant\n",
      "            return self.get_assignment(experiment_name).variant\n"),
-    ("non-finite-time-served", CONTEXT,
-     "            if switchback is not None and self._non_finite(now):\n",
-     "            if False:\n"),
     ("walk-unit-branch-time-dropped", CONTEXT,
      "                assignment = self._unit_first_at(name, now)\n"
      "                times[id(assignment)] = self._resolved_time(assignment, now)\n",
@@ -748,11 +745,11 @@ MUTANTS = [
     ("override-keeps-only-the-last-lookup", CONTEXT,
      "            for slot, slot_now in reversed(scope[2]):\n",
      "            for slot, slot_now in scope[2][-1:]:\n"),
-    ("write-side-non-finite-unchecked", CONTEXT,
+    ("non-finite-time-served", CONTEXT,
      "            if self._non_finite(now):\n"
-     "                # Rechecked here: a refresh can install the switchback after\n",
+     "                # A non-finite time selects no period and cannot be an\n",
      "            if False:\n"
-     "                # Rechecked here: a refresh can install the switchback after\n"),
+     "                # A non-finite time selects no period and cannot be an\n"),
     ("serializer-strips-attribute-nulls", SERIALIZER,
      "        event = jsons.dump(publish_event)\n",
      "        event = jsons.dump(publish_event)\n"

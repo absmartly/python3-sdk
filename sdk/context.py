@@ -2261,11 +2261,6 @@ class Context:
             if now is None:
                 now = exposed_at if exposed_at is not None else \
                     self.clock.millis()
-            if switchback is not None and self._non_finite(now):
-                # A non-finite time selects no period and cannot be an
-                # exposure time (not a JSON number): silent control, before
-                # any precedence (full-on, rules) could serve and expose.
-                return self._silent_control(experiment_name)
             if switchback is not None and (
                     epoch is None or
                     epoch.generation == switchback.generation):
@@ -2291,8 +2286,11 @@ class Context:
                 self._prune_switchback_names()
                 return None
             if self._non_finite(now):
-                # Rechecked here: a refresh can install the switchback after
-                # the read side saw none.
+                # A non-finite time selects no period and cannot be an
+                # exposure time (not a JSON number): silent control, before
+                # any precedence (full-on, rules) could serve and expose.
+                # Checked under the write lock, against the installed
+                # definition. (On the read side it selects no cached slot.)
                 return self._silent_control(experiment_name)
 
             period = switchback.period(now)

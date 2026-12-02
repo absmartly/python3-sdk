@@ -14,7 +14,8 @@ import tempfile
 REPO = pathlib.Path(__file__).resolve().parent.parent
 TESTS = ["test.test_switchback_assigner", "test.test_context_switchback",
          "test.test_context_switchback_cluster",
-         "test.test_default_context_event_serializer"]
+         "test.test_default_context_event_serializer",
+         "test.test_local_server_integration"]
 CONTEXT = "sdk/context.py"
 SERVING = "sdk/internal/switchback_serving.py"
 KEYS = "sdk/internal/switchback_cluster_keys.py"
@@ -744,6 +745,20 @@ MUTANTS = [
      "            slot.switchback_serving is\n"
      "            getattr(assignment, \"switchback_serving\", None)))\n",
      "            slot.name == assignment.name))\n"),
+    ("override-keeps-only-the-last-lookup", CONTEXT,
+     "            for slot, slot_now in reversed(scope[2]):\n",
+     "            for slot, slot_now in scope[2][-1:]:\n"),
+    ("write-side-non-finite-unchecked", CONTEXT,
+     "            if self._non_finite(now):\n"
+     "                # Rechecked here: a refresh can install the switchback after\n",
+     "            if False:\n"
+     "                # Rechecked here: a refresh can install the switchback after\n"),
+    ("serializer-strips-attribute-nulls", SERIALIZER,
+     "        event = jsons.dump(publish_event)\n",
+     "        event = jsons.dump(publish_event)\n"
+     "        if isinstance(event, dict) and event.get(\"attributes\"):\n"
+     "            event[\"attributes\"] = jsons.dump(\n"
+     "                publish_event.attributes, strip_nulls=True)\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

@@ -3856,6 +3856,67 @@ class Review54c09b4Test(SwitchbackTestCase):
                          [(e[3], e[4]) for e in
                           self.published_exposures(context)])
 
+    def test_an_override_returning_an_earlier_lookup_exposes_at_its_time(self):
+        # Outer read in period 1; the override looks up period 0, then
+        # period 2, and returns (a copy of) the period-0 slot: the read
+        # serves period 0's arm and exposes it at the period-0 time.
+        import copy
+        from sdk.context import Context
+
+        class TwoLookups(Context):
+            copying = False
+
+            def get_assignment(self, name, exposed_at=None):
+                first = super().get_assignment(name, exposed_at=ANCHOR + 7)
+                super().get_assignment(name, exposed_at=ANCHOR + 2 * HOUR + 9)
+                return copy.copy(first) if self.copying else first
+
+        self.assertNotEqual(EXPECTED_2_ARMS[0], EXPECTED_2_ARMS[1])
+        for copying in (False, True):
+            for api in ("get_treatment", "get_variable_value"):
+                case = (copying, api)
+                self.client.published.clear()
+                self.clock.now = ANCHOR
+                context = self.subclass_context(TwoLookups, [switchback()])
+                context.copying = copying
+                self.clock.now = ANCHOR + HOUR + 5
+                if api == "get_treatment":
+                    value = context.get_treatment("exp_sb")
+                else:
+                    value = context.get_variable_value("sb.arm", -1)
+                self.assertEqual(EXPECTED_2_ARMS[0], value, case)
+                self.assertEqual([(EXPECTED_2_ARMS[0], ANCHOR + 7)],
+                                 [(e[3], e[4]) for e in
+                                  self.published_exposures(context)], case)
+
+    def test_a_refresh_before_the_write_side_rechecks_a_non_finite_time(self):
+        # The read side sees exp_sb as a unit experiment (a former
+        # switchback, epoch cached); a refresh installs an eligible full-on
+        # switchback before the write side. inf still serves silent control.
+        context = self.create_context([switchback()])
+        self.clock.now = ANCHOR + 5
+        context.get_treatment("exp_sb")
+        context.publish()
+        self.client.published.clear()
+        self.refresh_to(context, unit_twin(1, "exp_sb"))
+        lock = context.context_lock
+        acquire_write = lock.acquire_write
+        done = []
+
+        def install_on_write():
+            if not done:
+                done.append(1)
+                self.refresh_to(context, switchback(fullOnVariant=1,
+                                                    iteration=2))
+            acquire_write()
+
+        lock.acquire_write = install_on_write
+        value = context.get_treatment("exp_sb", exposed_at=float("inf"))
+        lock.acquire_write = acquire_write
+        self.assertEqual([1], done)
+        self.assertEqual(0, value)
+        self.assertEqual(0, context.get_pending_count())
+
     def test_a_stale_override_time_never_stamps_another_slot(self):
         # An override lookup of exp_a at a pinned time leaves its record;
         # a later read of exp_b must expose at its own reading.

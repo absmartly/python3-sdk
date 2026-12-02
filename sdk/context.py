@@ -1597,8 +1597,8 @@ class Context:
         if read is _NO_SWITCHBACK_READ:
             read = self._make_switchback_read()
         previous = getattr(read, "scope", None)
-        # [name, reading, slot resolved in this scope, its reading]
-        scope = read.scope = [experiment_name, now, None, None]
+        # [name, reading, [(slot resolved in this scope, its reading)...]]
+        scope = read.scope = [experiment_name, now, []]
         assignment = None
         try:
             # The released calling convention: get_treatment always passed
@@ -1613,12 +1613,16 @@ class Context:
             return assignment
         finally:
             read.scope = previous
-            # The reading the returned slot was resolved at in this scope
-            # (an explicit exposed_at the override passed to super()
-            # included), for the caller to expose it at; set last, so no
-            # nested read can replace it before the caller reads it.
-            read.resolved = (assignment, scope[3]) \
-                if _same_slot(scope[2], assignment) else None
+            # The reading the returned slot (or a copy of it) was resolved at
+            # in this scope, whichever of the override's super() lookups
+            # produced it (an explicit exposed_at it passed included), for
+            # the caller to expose it at; set last, so no nested read can
+            # replace it before the caller reads it.
+            read.resolved = None
+            for slot, slot_now in reversed(scope[2]):
+                if _same_slot(slot, assignment):
+                    read.resolved = (assignment, slot_now)
+                    break
 
     def get_variable_keys(self):
         """Map each variable key to the name of one experiment defining it.
@@ -1884,8 +1888,7 @@ class Context:
                     read.now = now
                     read.slot = assignment
                     if scope is not None and scope[0] == experiment_name:
-                        scope[2] = assignment
-                        scope[3] = now
+                        scope[2].append((assignment, now))
                     return assignment
             assignment = self._get_unit_assignment(experiment_name, exposed_at)
             if assignment is not None:
@@ -2287,6 +2290,10 @@ class Context:
             if switchback is None:
                 self._prune_switchback_names()
                 return None
+            if self._non_finite(now):
+                # Rechecked here: a refresh can install the switchback after
+                # the read side saw none.
+                return self._silent_control(experiment_name)
 
             period = switchback.period(now)
             slot_key = _switchback_slot_key(experiment_name, period)

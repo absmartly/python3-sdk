@@ -124,6 +124,37 @@ class LocalServerIntegrationTest(unittest.TestCase):
 
         context.close()
 
+    def test_caller_nulls_reach_the_wire_and_null_fields_do_not(self):
+        # A real PUT /context: nulls inside attribute values and goal
+        # properties are sent as given; a goal without properties and an
+        # attribute whose whole value is None carry no such field.
+        sdk = ABsmartly.create(
+            endpoint=self.base_url,
+            api_key="test-api-key",
+            application="website",
+            environment="dev",
+        )
+        context_config = ContextConfig()
+        context_config.units = {"user_id": "123456789"}
+        context = sdk.create_context(context_config)
+        context.wait_until_ready()
+        context.set_attribute("profile", {"city": None, "tags": [None, "a"]})
+        context.set_attribute("cleared", None)
+        context.track("purchase", {"amount": None, "order": {"coupon": None}})
+        context.track("signup", None)
+        context.publish()
+
+        body = [r for r in RECORDED if r["method"] == "PUT"][0]["body"]
+        attributes = {a["name"]: a for a in body["attributes"]}
+        self.assertEqual({"city": None, "tags": [None, "a"]},
+                         attributes["profile"]["value"])
+        self.assertNotIn("value", attributes["cleared"])
+        goals = {g["name"]: g for g in body["goals"]}
+        self.assertEqual({"amount": None, "order": {"coupon": None}},
+                         goals["purchase"]["properties"])
+        self.assertNotIn("properties", goals["signup"])
+        context.close()
+
     def test_holdouts_over_real_get_and_put(self):
         # session_id e791e240... is in arm 0 (held out) of a [0.1, 0.9]
         # holdout with seeds 13/111, and in variant 1 of the experiments.

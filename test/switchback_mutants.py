@@ -44,7 +44,9 @@ def analysis_field(name):
 # _override_assignment_at sets read.resolved to the slot it is about to
 # return, as the last step of every override lookup, and every caller reads
 # it right after its own lookup, so the record always names the caller's
-# slot (or a copy); the check is defensive only. The cost they would add is outside these probes; the
+# slot (or a copy); the check is defensive only. Dropping the switchback
+# hook view's _origin is equivalent too: the view is a copy and keeps the
+# slot's switchback_slot, through which _source finds the retirement. The cost they would add is outside these probes; the
 # unit fast paths are pinned by the routing tests. Also not probed: making
 # _assignment_at's fallback read the clock again (get_assignment instead of
 # _get_assignment_at with the walk's reading). Only the shared-key walk
@@ -341,18 +343,9 @@ MUTANTS = [
      "            return cached.overridden and \\\n"
      "                cached.variant == self.overrides[experiment_name]",
      "            return cached.overridden"),
-    ("silent-slot-skips-close-check", CONTEXT,
-     "                self.event_lock.acquire_write()\n"
-     "                self.check_not_closed()\n"
-     "                if assignment.retired:\n"
-     "                    return False\n"
-     "                assignment.exposed.compare_and_set(False, True)\n"
-     "                return True",
-     "                self.event_lock.acquire_write()\n"
-     "                if assignment.retired:\n"
-     "                    return False\n"
-     "                assignment.exposed.compare_and_set(False, True)\n"
-     "                return True"),
+    ('silent-slot-skips-close-check', CONTEXT,
+     '                self.event_lock.acquire_write()\n                self.check_not_closed()\n                if source.retired:\n                    return False\n                assignment.exposed.compare_and_set(False, True)\n                return True',
+     '                self.event_lock.acquire_write()\n                if source.retired:\n                    return False\n                assignment.exposed.compare_and_set(False, True)\n                return True'),
     ("hook-view-shared", CONTEXT,
      "            view = copy.copy(assignment)\n",
      "            view = assignment\n"),
@@ -413,8 +406,8 @@ MUTANTS = [
      '            elif now is None:\n                # A refresh may make the name a switchback in between',
      '            elif now is None and self._switchback_names:\n                now = self.clock.millis()\n                assignment = self._unit_first_at(name, now)\n            elif now is None:\n                # A refresh may make the name a switchback in between'),
     ('walk-handoff-only-when-exposing', CONTEXT,
-     '                if assignment.switchback:\n                    now = self._read_time_of(assignment)',
-     '                if assignment.switchback and expose:\n                    now = self._read_time_of(assignment)'),
+     '                    elif getattr(self._switchback_read, "explicit", False):\n',
+     '                    elif getattr(self._switchback_read, "explicit", False) or not expose:\n'),
     ("treatment-retry-exposes-without-time", CONTEXT,
      "                if assignment.exposed.value or \\\n"
      "                        self._expose_at(assignment, None):\n"
@@ -511,8 +504,6 @@ MUTANTS = [
     ('variable-walk-reads-per-experiment', CONTEXT,
      '            if name in self._switchback_names:\n                if now is None:\n                    now = self.clock.millis()\n                assignment = self._assignment_at(name, None, now)',
      '            if name in self._switchback_names:\n                now = self.clock.millis()\n                assignment = self._assignment_at(name, None, now)'),
-    ("hook-view-loses-retirement", CONTEXT,
-     "            view._origin = assignment\n", ""),
     ('expose-at-ignores-handoff-time', CONTEXT,
      '            if resolved_at is None:\n                resolved_at = self._read_time_of(assignment)\n',
      ''),
@@ -615,10 +606,9 @@ MUTANTS = [
      "                    # A refresh made the name a switchback after the routing\n",
      "                if False:\n"
      "                    # A refresh made the name a switchback after the routing\n"),
-    ("hook-decline-is-retirement", CONTEXT,
-     "            self.queue_exposure(view)\n"
-     "            return assignment.exposed.value or not assignment.retired\n",
-     "            return self.queue_exposure(view) is not False\n"),
+    ('hook-decline-is-retirement', CONTEXT,
+     '            self.queue_exposure(view)\n            return assignment.exposed.value or not source.retired\n',
+     '            return self.queue_exposure(view) is not False\n'),
     ("read-time-ignores-its-slot", CONTEXT,
      "        return read.now if read.slot is assignment else None\n",
      "        return read.now\n"),
@@ -641,7 +631,7 @@ MUTANTS = [
      '            if assignment.exposed.value or \\\n                    self._expose_at(assignment, resolved_at):',
      '            if self._expose_at(assignment, resolved_at):'),
     ('hook-retirement-ignored', CONTEXT,
-     '            self.queue_exposure(view)\n            return assignment.exposed.value or not assignment.retired\n',
+     '            self.queue_exposure(view)\n            return assignment.exposed.value or not source.retired\n',
      '            self.queue_exposure(view)\n            return True\n'),
     ('rule-callback-stamp-too-late', CONTEXT,
      '        checked_seq = self._attrs_seq\n        rule_variant, _ = self._resolve_rule(\n            data, unit_type=serving.unit_type)\n',
@@ -653,7 +643,7 @@ MUTANTS = [
      '                        now = self.clock.millis()\n                        assignment = self._assignment_at(name, None, now)\n',
      '                        now = self.clock.millis()\n'),
     ('retired-slot-offered-to-hook', CONTEXT,
-     '                self.event_lock.acquire_write()\n                if assignment.retired:\n                    return False\n            finally:\n                self.event_lock.release_write()\n            view = copy.copy(assignment)',
+     '                self.event_lock.acquire_write()\n                if source.retired:\n                    return False\n            finally:\n                self.event_lock.release_write()\n            view = copy.copy(assignment)',
      '                self.event_lock.acquire_write()\n            finally:\n                self.event_lock.release_write()\n            view = copy.copy(assignment)'),
     ('override-gets-positional-exposed-at', CONTEXT,
      '            else:\n                assignment = self.get_assignment(experiment_name,\n                                                 exposed_at=exposed_at)\n',
@@ -729,19 +719,19 @@ MUTANTS = [
      "                assignment = self._unit_first_at(name, now)\n"
      "                times[id(assignment)] = self._resolved_time(assignment, now)\n",
      "                assignment = self._unit_first_at(name, now)\n"),
-    ("copy-loses-the-chosen-time", CONTEXT,
-     "        slot is assignment or (\n",
-     "        slot is assignment or False and (\n"),
+    ('copy-loses-the-chosen-time', CONTEXT,
+     '        slot is assignment or\n        (slot.switchback_slot is not None and\n',
+     '        slot is assignment or False and\n        (slot.switchback_slot is not None and\n'),
     ("peek-scope-for-every-name", CONTEXT,
      "        if experiment_name in self._switchback_names and \\\n"
      "                getattr(self.get_assignment",
      "        if True and \\\n"
      "                getattr(self.get_assignment"),
     ("same-slot-by-experiment-name", CONTEXT,
-     "            slot.switchback_serving is not None and\n"
-     "            slot.switchback_serving is\n"
-     "            getattr(assignment, \"switchback_serving\", None)))\n",
-     "            slot.name == assignment.name))\n"),
+     "        (slot.switchback_slot is not None and\n"
+     "         getattr(assignment, \"switchback_slot\", None) is\n"
+     "         slot.switchback_slot))\n",
+     "        (slot.name == assignment.name))\n"),
     ("override-keeps-only-the-last-lookup", CONTEXT,
      "            for slot, slot_now in reversed(scope[2]):\n",
      "            for slot, slot_now in scope[2][-1:]:\n"),
@@ -768,6 +758,20 @@ MUTANTS = [
     ("non-finite-only-positive", CONTEXT,
      "        return isinstance(value, float) and not math.isfinite(value)\n",
      "        return isinstance(value, float) and (value != value or value > 0 and not math.isfinite(value))\n"),
+    ("same-slot-by-serving", CONTEXT,
+     "        (slot.switchback_slot is not None and\n"
+     "         getattr(assignment, \"switchback_slot\", None) is\n"
+     "         slot.switchback_slot))\n",
+     "        (slot.switchback_serving is not None and\n"
+     "         getattr(assignment, \"switchback_serving\", None) is\n"
+     "         slot.switchback_serving))\n"),
+    ("copy-ignores-slot-retirement", CONTEXT,
+     "    slot = getattr(assignment, \"switchback_slot\", None)\n"
+     "    return slot if slot is not None else assignment\n",
+     "    return assignment\n"),
+    ("explicit-time-sets-the-walk", CONTEXT,
+     "                    elif getattr(self._switchback_read, \"explicit\", False):\n",
+     "                    elif False:\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

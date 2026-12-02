@@ -66,6 +66,10 @@ class Assignment:
     switchback_serving = None
     switchback_custom: Optional[int] = None
     switchback_silent: bool = False
+    # The switchback slot itself; a shallow copy (a get_assignment override
+    # may return one) keeps pointing at it, so the copy is matched to its
+    # slot and sees the slot's retirement.
+    switchback_slot = None
 
     def __init__(self):
         self.id: Optional[int] = 0
@@ -210,13 +214,24 @@ class _Switchback:
 
 def _same_slot(slot, assignment):
     # `assignment` is the switchback slot itself or a copy of it (a released
-    # get_assignment override may copy super()'s result): copies share the
-    # slot's serving resolution object.
+    # get_assignment override may copy super()'s result). Distinct slots of
+    # one period (a replacement after an audience change) share a serving
+    # resolution, so only the slot's own identity tells them apart.
     return slot is not None and assignment is not None and (
-        slot is assignment or (
-            slot.switchback_serving is not None and
-            slot.switchback_serving is
-            getattr(assignment, "switchback_serving", None)))
+        slot is assignment or
+        (slot.switchback_slot is not None and
+         getattr(assignment, "switchback_slot", None) is
+         slot.switchback_slot))
+
+
+def _source(assignment):
+    # The assignment whose state (retirement) governs this one: the slot a
+    # copy or an SDK hook view was made from, else the assignment itself.
+    origin = getattr(assignment, "_origin", None)
+    if origin is not None:
+        return origin
+    slot = getattr(assignment, "switchback_slot", None)
+    return slot if slot is not None else assignment
 
 
 class _NoSwitchbackRead:
@@ -225,6 +240,7 @@ class _NoSwitchbackRead:
     __slots__ = ()
     now = None
     slot = None
+    explicit = False
 
 
 _NO_SWITCHBACK_READ = _NoSwitchbackRead()
@@ -1433,10 +1449,18 @@ class Context:
                 # the walk's if it is that slot's.
                 assignment = self.get_assignment(name)
                 if assignment.switchback:
-                    now = self._read_time_of(assignment)
-                    if now is None:
+                    handed = self._read_time_of(assignment)
+                    if handed is None:
+                        # A nested read replaced the handoff's reading.
                         now = self.clock.millis()
                         assignment = self._assignment_at(name, None, now)
+                    elif getattr(self._switchback_read, "explicit", False):
+                        # The candidate's own (explicit) time; the walk's
+                        # shared reading is the clock's.
+                        times[id(assignment)] = handed
+                        now = self.clock.millis()
+                    else:
+                        now = handed
             else:
                 # The unit path first, through an overridden get_assignment
                 # when a subclass has one (its released signature has no
@@ -1856,6 +1880,7 @@ class Context:
             now = scope[1]
         read.now = None
         read.slot = None
+        read.explicit = False
         handed_off = False
         stalled = 0
         index = None
@@ -1887,6 +1912,9 @@ class Context:
                     # finds another slot here knows the reading is not its.
                     read.now = now
                     read.slot = assignment
+                    # A time the caller passed (an override's exposed_at)
+                    # governs this slot only, never a shared walk reading.
+                    read.explicit = exposed_at is not None
                     if scope is not None and scope[0] == experiment_name:
                         scope[2].append((assignment, now))
                     return assignment
@@ -2311,6 +2339,7 @@ class Context:
             assignment.eligible = True
             assignment.data_failed = failed
             assignment.switchback = True
+            assignment.switchback_slot = assignment
             assignment.switchback_generation = switchback.generation
             # Within one period slot the serving unit and cluster key are
             # read once: a slot replaced in the same epoch, for example after
@@ -2905,13 +2934,14 @@ class Context:
             self.set_timeout()
 
     def _expose_switchback(self, assignment: Assignment, resolved_at):
+        source = _source(assignment)
         if assignment.switchback_silent:
             # No linked unit, an ineligible cluster, or no draw: the Collector
             # records nothing, so nothing is queued.
             try:
                 self.event_lock.acquire_write()
                 self.check_not_closed()
-                if assignment.retired:
+                if source.retired:
                     return False
                 assignment.exposed.compare_and_set(False, True)
                 return True
@@ -2929,15 +2959,15 @@ class Context:
             # queued the view and then returned False is not retried.
             try:
                 self.event_lock.acquire_write()
-                if assignment.retired:
+                if source.retired:
                     return False
             finally:
                 self.event_lock.release_write()
             view = copy.copy(assignment)
             view.exposedAt = exposed_at
-            view._origin = assignment
+            view._origin = source
             self.queue_exposure(view)
-            return assignment.exposed.value or not assignment.retired
+            return assignment.exposed.value or not source.retired
         return self._queue_exposure_at(assignment, exposed_at) is not False
 
     def _switchback_exposed_at(self, assignment, now):
@@ -3124,8 +3154,7 @@ class Context:
             # A placeholder computed before recovery: its experiment is
             # now known, so the next read recomputes and exposes it.
             return None
-        if getattr(getattr(assignment, "_origin", assignment), "retired",
-                   False):
+        if getattr(_source(assignment), "retired", False):
             return False
         if not assignment.exposed.compare_and_set(False, True):
             return None

@@ -27,14 +27,16 @@ class SystemClockUTCTest(unittest.TestCase):
         self.assertLessEqual(value, after)
 
     def test_millis_has_millisecond_resolution(self):
-        # Whole seconds would make every reading a multiple of 1000.
+        # Adjacent nanosecond readings one millisecond apart give adjacent
+        # milliseconds: no truncation to seconds or to 10 ms steps.
+        from unittest import mock
         clock = SystemClockUTC()
-        readings = set()
-        deadline = time.monotonic() + 2
-        while time.monotonic() < deadline and len(readings) < 50:
-            readings.add(clock.millis() % 1000)
-            time.sleep(0.0013)
-        self.assertGreater(len(readings), 1)
+        for nanos, millis in ((1_000_000_000, 1000), (1_001_000_000, 1001),
+                              (1_001_999_999, 1001), (1_009_000_000, 1009),
+                              (1_767_225_600_123_456_789, 1_767_225_600_123)):
+            with mock.patch("sdk.time.system_clock_utc.time.time_ns",
+                            return_value=nanos):
+                self.assertEqual(millis, clock.millis(), nanos)
 
     @unittest.skipUnless(hasattr(time, "tzset"), "needs TZ support")
     def test_millis_ignores_the_local_time_zone(self):

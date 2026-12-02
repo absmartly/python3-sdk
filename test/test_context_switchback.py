@@ -46,6 +46,14 @@ class SwitchbackTestCase(SwitchbackFixture, unittest.TestCase):
     def setUp(self):
         self.set_up_fixture()
 
+    def subclass_context(self, cls, experiments, **kwargs):
+        # A context of a Context subclass (a customer override), built like
+        # create_context.
+        plain = self.create_context(experiments, **kwargs)
+        context = cls.__new__(cls)
+        context.__dict__.update(plain.__dict__)
+        return context
+
     def resolution(self, context, name="exp_sb"):
         """The cached slot at the clock's current reading (the Java SDK's
         switchbackResolutionForTest seam)."""
@@ -3344,12 +3352,6 @@ class JervasionRound7Test(SwitchbackTestCase):
 
 
 class Review86c9a79Test(SwitchbackTestCase):
-    def subclass_context(self, cls, experiments, **kwargs):
-        plain = self.create_context(experiments, **kwargs)
-        context = cls.__new__(cls)
-        context.__dict__.update(plain.__dict__)
-        return context
-
     def test_all_read_apis_consult_a_switchback_assignment_override(self):
         import copy
         from sdk.context import Context
@@ -3518,12 +3520,6 @@ class Review86c9a79Test(SwitchbackTestCase):
 
 
 class ReviewA158ab9Test(SwitchbackTestCase):
-    def subclass_context(self, cls, experiments, **kwargs):
-        plain = self.create_context(experiments, **kwargs)
-        context = cls.__new__(cls)
-        context.__dict__.update(plain.__dict__)
-        return context
-
     def test_keyword_compatible_overrides_keep_the_released_convention(self):
         # 0.4.0 called get_assignment(name) in variable walks and
         # get_assignment(name, exposed_at=...) in treatment reads, so an
@@ -3585,12 +3581,6 @@ class ReviewA158ab9Test(SwitchbackTestCase):
 
 
 class Review28ef43aTest(SwitchbackTestCase):
-    def subclass_context(self, cls, experiments, **kwargs):
-        plain = self.create_context(experiments, **kwargs)
-        context = cls.__new__(cls)
-        context.__dict__.update(plain.__dict__)
-        return context
-
     def test_treatment_passes_exposed_at_to_a_required_parameter(self):
         # 0.4.0's get_treatment always called get_assignment(name,
         # exposed_at=exposed_at), None included: an override requiring the
@@ -3762,12 +3752,6 @@ class Review28ef43aTest(SwitchbackTestCase):
 
 
 class Review54c09b4Test(SwitchbackTestCase):
-    def subclass_context(self, cls, experiments, **kwargs):
-        plain = self.create_context(experiments, **kwargs)
-        context = cls.__new__(cls)
-        context.__dict__.update(plain.__dict__)
-        return context
-
     def test_subclass_peek_on_unit_experiment_makes_no_switchback_state(self):
         # A peek through a get_assignment override keeps 0.4.0's path for a
         # unit experiment: no switchback state, no timing scope.
@@ -3998,6 +3982,106 @@ class Review54c09b4Test(SwitchbackTestCase):
         self.assertEqual([("exp_b", value, ANCHOR + HOUR + 5)],
                          [(e[1], e[3], e[4]) for e in
                           self.published_exposures(context)])
+
+
+class Review4f75b16Test(SwitchbackTestCase):
+    def test_a_same_period_replacement_keeps_the_returned_slots_time(self):
+        # Strict audience. The override resolves arm-1's slot (gold) at +7,
+        # sets tier=silver at +800, resolves the replacement slot (strict
+        # mismatch, arm 0) at +900, and returns the first (or a copy). The
+        # read serves and exposes the first slot, at +7 with its audience
+        # result, not at the replacement's time.
+        import copy
+        from sdk.context import Context
+
+        class Replace(Context):
+            copying = False
+
+            def get_assignment(self, name, exposed_at=None):
+                first = super().get_assignment(
+                    name, exposed_at=ANCHOR + HOUR + 7)
+                self.clock.now = ANCHOR + HOUR + 800
+                self.set_attribute("tier", "silver")
+                super().get_assignment(name, exposed_at=ANCHOR + HOUR + 900)
+                return copy.copy(first) if self.copying else first
+
+        for copying in (False, True):
+            for api in ("get_treatment", "get_variable_value"):
+                case = (copying, api)
+                self.client.published.clear()
+                self.clock.now = ANCHOR + HOUR + 5
+                context = self.subclass_context(
+                    Replace, [switchback(audience=STRICT_GOLD_AUDIENCE,
+                                         audienceStrict=True)],
+                    attributes={"tier": "gold"})
+                context.copying = copying
+                if api == "get_treatment":
+                    value = context.get_treatment("exp_sb")
+                else:
+                    value = context.get_variable_value("sb.arm", -1)
+                self.assertEqual(EXPECTED_2_ARMS[1], value, case)
+                published = [(e[3], e[4], e[10]) for e in
+                             self.published_exposures(context)]
+                self.assertEqual([(EXPECTED_2_ARMS[1], ANCHOR + HOUR + 7,
+                                   False)], published, case)
+
+    def test_one_candidates_explicit_time_never_sets_the_walks_period(self):
+        # exp_a is a unit name refreshed into a silent switchback; the
+        # override pins it at +7 (period 0). exp_b, the next candidate,
+        # resolves at the walk's clock reading (period 1), not at +7.
+        from sdk.context import Context
+
+        class PinA(Context):
+            def get_assignment(self, name, exposed_at=None):
+                if name == "exp_a" and exposed_at is None:
+                    exposed_at = ANCHOR + 7
+                return super().get_assignment(name, exposed_at=exposed_at)
+
+        silent = switchback(1, "exp_a", unitType="other_id",
+                            switchbackClusters=clusters("other_id",
+                                                        CLUSTER_PATH))
+        self.clock.now = ANCHOR
+        context = self.subclass_context(PinA, [silent,
+                                               switchback(2, "exp_b")])
+        context._switchback_names = context._switchback_names - {"exp_a"}
+        self.clock.now = ANCHOR + HOUR + 5
+        self.assertEqual(EXPECTED_2_ARMS[1],
+                         context.get_variable_value("sb.arm", -1))
+        self.assertEqual([("exp_b", EXPECTED_2_ARMS[1], ANCHOR + HOUR + 5)],
+                         [(e[1], e[3], e[4]) for e in
+                          self.published_exposures(context)])
+
+    def test_a_copy_of_a_retired_slot_is_never_exposed(self):
+        # An override for arm 1 with no linked unit: the override copies
+        # super()'s slot, then set_unit retires that slot, and it returns
+        # the copy. Original or copy, only the exposure under store_id is
+        # published.
+        import copy
+        from sdk.context import Context
+
+        class CopyThenSetUnit(Context):
+            copying = False
+
+            def get_assignment(self, name, exposed_at=None):
+                result = super().get_assignment(name, exposed_at)
+                if UNIT_TYPE not in self.units:
+                    snapshot = copy.copy(result) if self.copying else result
+                    self.set_unit(UNIT_TYPE, UID)
+                    return snapshot
+                return copy.copy(result) if self.copying else result
+
+        for copying in (False, True):
+            self.client.published.clear()
+            self.clock.now = ANCHOR + 5
+            context = self.subclass_context(CopyThenSetUnit, [switchback()],
+                                            units={},
+                                            overrides={"exp_sb": 1})
+            context.copying = copying
+            self.assertEqual(1, context.get_treatment("exp_sb"), copying)
+            self.assertEqual(1, context.get_treatment("exp_sb"), copying)
+            self.assertEqual([(UNIT_TYPE, 1)],
+                             [(e[2], e[3]) for e in
+                              self.published_exposures(context)], copying)
 
 
 if __name__ == "__main__":

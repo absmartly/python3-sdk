@@ -3690,6 +3690,15 @@ class Review28ef43aTest(SwitchbackTestCase):
                     "exp_sb", exposed_at=ANCHOR + 5), case)
                 self.assertEqual(1, context.get_pending_count(), case)
 
+    def test_the_period_of_a_non_finite_time_is_none(self):
+        # _Switchback.period itself rejects non-finite floats (the read
+        # paths stop them earlier; this keeps the helper total).
+        context = self.create_context([switchback()])
+        definition = context.get_experiment("exp_sb").switchback
+        for now in (float("inf"), float("-inf"), float("nan")):
+            self.assertIsNone(definition.period(now), now)
+        self.assertEqual(0, definition.period(ANCHOR + 0.5))
+
     def test_an_override_chooses_the_time_it_passes_to_super(self):
         # A released get_assignment override that passes its own exposed_at
         # to super() selects that period, and the exposure is stamped with

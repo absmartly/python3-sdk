@@ -1451,9 +1451,13 @@ class Context:
                 if assignment.switchback:
                     handed = self._read_time_of(assignment)
                     if handed is None:
-                        # A nested read replaced the handoff's reading.
+                        # A nested read replaced the handoff's reading, or
+                        # the override returned a copy: resolve again, at the
+                        # time the override's own lookup chooses.
                         now = self.clock.millis()
                         assignment = self._assignment_at(name, None, now)
+                        times[id(assignment)] = self._resolved_time(
+                            assignment, now)
                     elif getattr(self._switchback_read, "explicit", False):
                         # The candidate's own (explicit) time; the walk's
                         # shared reading is the clock's.

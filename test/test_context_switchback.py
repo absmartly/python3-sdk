@@ -4084,5 +4084,78 @@ class Review4f75b16Test(SwitchbackTestCase):
                               self.published_exposures(context)], copying)
 
 
+class ReviewD9d2323Test(SwitchbackTestCase):
+    def test_a_handed_off_candidates_explicit_time_is_its_exposure_time(self):
+        # exp_sb is routed as a unit (a refresh made it a switchback) and
+        # the override pins it at +7: it wins the key and is exposed at
+        # +7, whether it returns the slot or a copy. A second lookup of the
+        # same period slot at +9 makes +9 that slot's latest lookup.
+        import copy
+        from sdk.context import Context
+
+        class Pin(Context):
+            copying = False
+            nesting = False
+
+            def get_assignment(self, name, exposed_at=None):
+                if exposed_at is None:
+                    exposed_at = ANCHOR + 7
+                result = super().get_assignment(name, exposed_at=exposed_at)
+                if self.nesting:
+                    super().get_assignment(name, exposed_at=ANCHOR + 9)
+                return copy.copy(result) if self.copying else result
+
+        for copying in (False, True):
+            for nesting in (False, True):
+                case = (copying, nesting)
+                self.client.published.clear()
+                self.clock.now = ANCHOR
+                context = self.subclass_context(Pin, [switchback()])
+                context.copying, context.nesting = copying, nesting
+                context._switchback_names = frozenset()
+                self.clock.now = ANCHOR + HOUR + 5
+                self.assertEqual(EXPECTED_2_ARMS[0],
+                                 context.get_variable_value("sb.arm", -1),
+                                 case)
+                expected = ANCHOR + 9 if nesting else ANCHOR + 7
+                self.assertEqual([("exp_sb", EXPECTED_2_ARMS[0], expected)],
+                                 [(e[1], e[3], e[4]) for e in
+                                  self.published_exposures(context)], case)
+
+    def test_a_hook_is_never_offered_a_copy_of_a_retired_slot(self):
+        # The override copies super()'s no-linked-unit override slot, then
+        # set_unit retires the slot, and it returns the copy: a recording
+        # queue_exposure override is offered only the live exposure.
+        import copy
+        from sdk.context import Context
+
+        class CopyThenSetUnit(Context):
+            def get_assignment(self, name, exposed_at=None):
+                result = super().get_assignment(name, exposed_at)
+                if UNIT_TYPE not in self.units:
+                    snapshot = copy.copy(result)
+                    self.set_unit(UNIT_TYPE, UID)
+                    return snapshot
+                return copy.copy(result)
+
+        self.clock.now = ANCHOR + 5
+        context = self.subclass_context(CopyThenSetUnit, [switchback()],
+                                        units={}, overrides={"exp_sb": 1})
+        queue = context.queue_exposure
+        offered = []
+
+        def record(assignment):
+            offered.append(assignment.unit_type)
+            return queue(assignment)
+
+        context.queue_exposure = record
+        self.assertEqual(1, context.get_treatment("exp_sb"))
+        self.assertEqual(1, context.get_treatment("exp_sb"))
+        self.assertEqual([UNIT_TYPE], offered)
+        self.assertEqual([(UNIT_TYPE, 1)],
+                         [(e[2], e[3]) for e in
+                          self.published_exposures(context)])
+
+
 if __name__ == "__main__":
     unittest.main()

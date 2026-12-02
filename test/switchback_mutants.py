@@ -772,6 +772,28 @@ MUTANTS = [
     ("explicit-time-sets-the-walk", CONTEXT,
      "                    elif getattr(self._switchback_read, \"explicit\", False):\n",
      "                    elif False:\n"),
+    ("explicit-candidate-time-dropped", CONTEXT,
+     "                        times[id(assignment)] = handed\n",
+     ""),
+    ("hook-precheck-on-the-copy", CONTEXT,
+     "            try:\n"
+     "                self.event_lock.acquire_write()\n"
+     "                if source.retired:\n"
+     "                    return False\n"
+     "            finally:\n"
+     "                self.event_lock.release_write()\n"
+     "            view = copy.copy(assignment)\n",
+     "            try:\n"
+     "                self.event_lock.acquire_write()\n"
+     "                if assignment.retired:\n"
+     "                    return False\n"
+     "            finally:\n"
+     "                self.event_lock.release_write()\n"
+     "            view = copy.copy(assignment)\n"),
+    ("rerun-handoff-time-dropped", CONTEXT,
+     "                        times[id(assignment)] = self._resolved_time(\n"
+     "                            assignment, now)\n",
+     ""),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

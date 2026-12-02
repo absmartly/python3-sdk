@@ -145,3 +145,24 @@ class NullValueSerializationTest(unittest.TestCase):
         self.assertEqual({"name": "cleared", "setAt": 3},
                          body["attributes"][0])
         self.assertEqual({"type": "session_id"}, body["units"][0])
+
+    def test_caller_data_bytes_keep_their_order_and_ascii_escapes(self):
+        # Exactly the bytes 0.4.0 sent: caller key order, \\u escapes.
+        event = PublishEvent()
+        event.publishedAt = 1
+        goal = GoalAchievement()
+        goal.name = "g"
+        goal.achievedAt = 2
+        goal.properties = {"z": 1, "a": "é😀"}
+        event.goals = [goal]
+        self.assertEqual(
+            b'{"goals": [{"achievedAt": 2, "name": "g", "properties": '
+            b'{"z": 1, "a": "\\u00e9\\ud83d\\ude00"}}], "hashed": false, '
+            b'"historic": false, "publishedAt": 1}',
+            bytes(DefaultContextEventSerializer().serialize(event)))
+
+    def test_non_event_input_serializes_as_before(self):
+        serializer = DefaultContextEventSerializer()
+        self.assertEqual(b"null", bytes(serializer.serialize(None)))
+        self.assertEqual(b'"x"', bytes(serializer.serialize("x")))
+        self.assertEqual(b"[1, null]", bytes(serializer.serialize([1, None])))

@@ -685,17 +685,27 @@ MUTANTS = [
      "        if isinstance(now, float):\n"),
     # Publish serializer: only event-level null fields are left out.
     ("serializer-strips-caller-nulls", SERIALIZER,
-     "        event = _without_null_fields(jsons.dump(publish_event))\n",
-     "        event = _without_null_fields(jsons.dump(publish_event,\n"
-     "                                                strip_nulls=True))\n"),
+     "        event = jsons.dump(publish_event)\n",
+     "        event = jsons.dump(publish_event, strip_nulls=True)\n"),
     ("serializer-keeps-entry-null-fields", SERIALIZER,
-     "                event[key] = [_without_null_fields(entry)\n"
-     "                              if isinstance(entry, dict) else entry\n"
-     "                              for entry in entries]\n",
-     "                pass\n"),
+     "                    event[key] = [_without_null_fields(entry)\n"
+     "                                  if isinstance(entry, dict) else entry\n"
+     "                                  for entry in entries]\n",
+     "                    pass\n"),
     ("serializer-keeps-event-null-fields", SERIALIZER,
-     "        event = _without_null_fields(jsons.dump(publish_event))\n",
-     "        event = jsons.dump(publish_event)\n"),
+     "            event = _without_null_fields(event)\n",
+     ""),
+    ("serializer-sorts-caller-keys", SERIALIZER,
+     "        return bytearray(json.dumps(event), encoding='utf-8')\n",
+     "        return bytearray(json.dumps(event, sort_keys=True), "
+     "encoding='utf-8')\n"),
+    ("serializer-raw-utf8", SERIALIZER,
+     "        return bytearray(json.dumps(event), encoding='utf-8')\n",
+     "        return bytearray(json.dumps(event, ensure_ascii=False), "
+     "encoding='utf-8')\n"),
+    ("serializer-assumes-an-event", SERIALIZER,
+     "        if isinstance(event, dict):\n",
+     "        if True:\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

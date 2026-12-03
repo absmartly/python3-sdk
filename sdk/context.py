@@ -138,9 +138,13 @@ class _SwitchbackAssignment(Assignment):
         # a copy keeps its snapshot, including when a later lookup of the
         # same slot has changed the scope's reading.
         if self.switchback_slot is self:
-            scope = getattr(self._lookup_read, "scope", None)
-            if scope is not None and self in scope[2]:
-                clone._copied_lookup = (scope[3], scope[2][self])
+            scopes = self._lookup_read.scopes \
+                if self._lookup_read is not None else None
+            scope = scopes[-1] if scopes else None
+            lookups = scope[2] if scope is not None else None
+            if lookups is not None and self in lookups:
+                clone._copied_lookup = (scope, lookups[self],
+                                        scope[3][self])
         return clone
 
 
@@ -253,6 +257,44 @@ def _switchback_slot(assignment):
     return None
 
 
+def _close_scope(scope, scopes, assignment):
+    # A scope that looked a switchback up has ended: merge its lookups into
+    # the enclosing scope, then return the reading (and whether it was
+    # explicit) of the slot, copy or wrapper the override returned.
+    lookups = scope[2]
+    if scopes:
+        # A slot first looked up by a nested read is attributed to the
+        # enclosing read too, unless that read looked it up itself. A copy
+        # made in the nested read keeps that read's lookup.
+        parent = scopes[-1]
+        if parent[2] is None:
+            parent[2] = {}
+            parent[3] = {}
+        for slot, at in lookups.items():
+            if slot not in parent[2]:
+                parent[2][slot] = at
+                parent[3][slot] = scope[3][slot]
+        if parent[4] is None:
+            parent[4] = []
+        parent[4].append(scope)
+        if scope[4] is not None:
+            parent[4].extend(scope[4])
+    # The reading the returned slot (or a copy of it) was resolved at in
+    # this scope, whichever of the override's super() lookups produced it
+    # (an explicit exposed_at it passed included).
+    copied = getattr(assignment, "_copied_lookup", None)
+    if copied is not None and (
+            copied[0] is scope or scope[4] is not None and
+            any(nested is copied[0] for nested in scope[4])):
+        return copied[1], copied[2]
+    # A non-native wrapper points back to the slot it wrapped. Native
+    # copies use their own scope token, never the source slot's possibly
+    # newer lookup.
+    slot = assignment if isinstance(assignment, _SwitchbackAssignment) \
+        else _switchback_slot(assignment)
+    return lookups.get(slot), scope[3].get(slot, False)
+
+
 class _NoSwitchbackRead:
     # Context._switchback_read until a switchback is first resolved, so a
     # context without switchbacks never creates its thread-local.
@@ -263,6 +305,22 @@ class _NoSwitchbackRead:
 
 
 _NO_SWITCHBACK_READ = _NoSwitchbackRead()
+
+
+class _SwitchbackRead(threading.local):
+    # Per thread: the stack of override scopes (the innermost read's last),
+    # the reading the last handoff resolved a slot at, and the hook being
+    # forwarded. Class defaults, so reads are plain attribute loads.
+    resolved = None
+    forwarded = None
+    now = None
+    slot = None
+    explicit = False
+
+    def __init__(self):
+        self.scopes = []
+
+
 _NO_SWITCHBACK_NAMES = frozenset()
 # Read-only: _retain_switchback_period makes a context's own map first.
 _NO_SWITCHBACK_EPOCHS = types.MappingProxyType({})
@@ -531,6 +589,9 @@ class Context:
     _switchback_epochs = _NO_SWITCHBACK_EPOCHS
     _switchback_read = _NO_SWITCHBACK_READ
     _switchback_generations = 0
+    # Set once a payload with a switchback is installed; never cleared, so
+    # a name a refresh turned ordinary keeps its override's timing scope.
+    _had_switchbacks = False
 
     def __init__(self,
                  clock: Clock, config: ContextConfig,
@@ -937,6 +998,8 @@ class Context:
                     switchback.generation = self._switchback_generations
 
             self.index = index
+            if switchbacks:
+                self._had_switchbacks = True
             if switchbacks or self._switchback_epochs:
                 self._switchback_names = frozenset(
                     [e.data.name for e in switchbacks] +
@@ -1472,12 +1535,23 @@ class Context:
             elif now is None:
                 # A refresh may make the name a switchback in between: then
                 # get_assignment's handoff resolved it, and its reading is
-                # the walk's if it is that slot's.
-                assignment = self.get_assignment(name)
+                # the walk's if it is that slot's. Through an override, the
+                # read has its own scope, and a slot, copy or wrapper it
+                # returns keeps its lookup's reading.
+                scoped = self._had_switchbacks and (
+                    type(self) is not Context and
+                    type(self).get_assignment is not Context.get_assignment or
+                    "get_assignment" in self.__dict__ and self._scoped_override())
+                if scoped:
+                    assignment, scoped_at, scoped_explicit = \
+                        self._scoped_lookup(name, None, None)
+                else:
+                    assignment = self.get_assignment(name)
                 if (type(assignment) is not Assignment or
                         assignment.switchback_slot is not None) and \
                         _switchback_slot(assignment) is not None:
-                    handed = self._read_time_of(assignment)
+                    handed = scoped_at if scoped \
+                        else self._read_time_of(assignment)
                     if handed is None:
                         # A nested read replaced the handoff's reading, or
                         # the override returned a copy: resolve again, at the
@@ -1486,7 +1560,8 @@ class Context:
                         assignment = self._assignment_at(name, None, now)
                         if _switchback_slot(assignment) is not None:
                             candidate_at = self._resolved_time(assignment, now)
-                    elif getattr(self._switchback_read, "explicit", False):
+                    elif (scoped_explicit if scoped else
+                          getattr(self._switchback_read, "explicit", False)):
                         # The candidate's own (explicit) time; the walk's
                         # shared reading is the clock's.
                         candidate_at = handed
@@ -1561,14 +1636,15 @@ class Context:
 
     def peek_treatment(self, experiment_name: str):
         self.check_ready(True)
-        if experiment_name in self._switchback_names and \
-                getattr(self.get_assignment, "__func__", None) is not \
-                Context.get_assignment:
-            # A switchback peek has its own timing scope, so a peek an
-            # override makes while resolving the same experiment reads the
-            # clock afresh. Other peeks keep 0.4.0's path and cost.
-            return self._override_assignment_at(experiment_name, None,
-                                                None).variant
+        if self._had_switchbacks and (
+                type(self) is not Context and
+                type(self).get_assignment is not Context.get_assignment or
+                "get_assignment" in self.__dict__ and self._scoped_override()):
+            # A peek through an override has its own timing scope, so a
+            # peek it makes while resolving an experiment reads the clock
+            # afresh and never moves the outer read's lookup time.
+            return self._scoped_lookup(experiment_name, None,
+                                       None)[0].variant
         return self.get_assignment(experiment_name).variant
 
     def get_unit_hash(self, unit_type: str, unit_uid):
@@ -1588,15 +1664,43 @@ class Context:
         # A definition a refresh made a switchback in between is handed off
         # by get_assignment; _expose_at exposes it at the reading that
         # handoff took for this slot, else resolves it afresh.
-        assignment = self.get_assignment(experiment_name, exposed_at=exposed_at)
+        scoped = self._had_switchbacks and (
+            type(self) is not Context and
+            type(self).get_assignment is not Context.get_assignment or
+            "get_assignment" in self.__dict__ and self._scoped_override())
+        if scoped:
+            # _scoped_lookup, inlined on the most common read.
+            read = self._switchback_read
+            if read is _NO_SWITCHBACK_READ:
+                read = self._make_switchback_read()
+            scope = [experiment_name, None, None, None, None]
+            scopes = read.scopes
+            scopes.append(scope)
+            try:
+                assignment = self.get_assignment(experiment_name,
+                                                 exposed_at=exposed_at)
+            finally:
+                scopes.pop()
+            scoped_at = None if scope[2] is None else \
+                _close_scope(scope, scopes, assignment)[0]
+        else:
+            assignment = self.get_assignment(experiment_name,
+                                             exposed_at=exposed_at)
         # An ordinary assignment takes one attribute read; anything else
         # (a wrapper or an Assignment copy an override returns) is checked
         # for the SDK slot it came from.
         switchback = (type(assignment) is not Assignment or
                       assignment.switchback_slot is not None) and \
             _switchback_slot(assignment) is not None
-        if switchback and self._read_time_of(assignment) is None:
-            return self._switchback_treatment(experiment_name, exposed_at)
+        resolved_at = None
+        if switchback:
+            # The reading the returned slot, copy or wrapper was looked up
+            # at: kept, so it is neither resolved again nor moved.
+            resolved_at = scoped_at if scoped \
+                else self._read_time_of(assignment)
+            if resolved_at is None:
+                return self._switchback_treatment(experiment_name,
+                                                  exposed_at)
         if not switchback and exposed_at is not None and \
                 self._non_finite(exposed_at):
             # As for a switchback, a non-finite time publishes nothing (its
@@ -1605,7 +1709,7 @@ class Context:
             # read exposes it at its own time.
             return assignment.variant
         if (not assignment.exposed.value or assignment.holdouts_pending) and \
-                not (self._expose_at(assignment, None) if switchback
+                not (self._expose_at(assignment, resolved_at) if switchback
                      else self._expose(assignment)):
             for _ in range(_MAX_EXPOSURE_ATTEMPTS - 1):
                 # A refresh may have made the name a switchback since the
@@ -1614,18 +1718,27 @@ class Context:
                 if experiment_name in self._switchback_names:
                     return self._switchback_treatment(experiment_name,
                                                       exposed_at)
-                assignment = self.get_assignment(experiment_name,
-                                                 exposed_at=exposed_at)
+                # The retry reads in its own scope as the first attempt
+                # did, so a nested read cannot move its lookup's time.
+                if scoped:
+                    assignment, scoped_at, _ = self._scoped_lookup(
+                        experiment_name, exposed_at, None, treatment=True)
+                else:
+                    assignment = self.get_assignment(experiment_name,
+                                                     exposed_at=exposed_at)
+                resolved_at = None
                 if (type(assignment) is not Assignment or
                         assignment.switchback_slot is not None) and \
-                        _switchback_slot(assignment) is not None and \
-                        self._read_time_of(assignment) is None:
-                    return self._switchback_treatment(experiment_name,
-                                                      exposed_at)
+                        _switchback_slot(assignment) is not None:
+                    resolved_at = scoped_at if scoped \
+                        else self._read_time_of(assignment)
+                    if resolved_at is None:
+                        return self._switchback_treatment(experiment_name,
+                                                          exposed_at)
                 if self._ordinary_non_finite(assignment, exposed_at):
                     return assignment.variant
                 if assignment.exposed.value or \
-                        self._expose_at(assignment, None):
+                        self._expose_at(assignment, resolved_at):
                     break
         return assignment.variant
 
@@ -1644,8 +1757,12 @@ class Context:
                 # made the name one): published nothing, as get_treatment.
                 return assignment.variant
             resolved_at = self._resolved_time(assignment, now)
-            if assignment.exposed.value or \
-                    self._expose_at(assignment, resolved_at):
+            # An ordinary assignment the route resolved (a redirect or a
+            # refresh) retries its pending holdouts, as get_treatment does.
+            done = assignment.exposed.value and not (
+                assignment.holdouts_pending and
+                _switchback_slot(assignment) is None)
+            if done or self._expose_at(assignment, resolved_at):
                 break
         return assignment.variant
 
@@ -1676,17 +1793,33 @@ class Context:
 
     def _override_assignment_at(self, experiment_name, exposed_at, now,
                                 treatment=False):
+        # As _scoped_lookup, recording the returned assignment's reading on
+        # the thread for _resolved_time.
+        assignment, at, _ = self._scoped_lookup(experiment_name, exposed_at,
+                                                now, treatment)
+        self._switchback_read.resolved = (assignment, at) \
+            if at is not None else None
+        return assignment
+
+    def _scoped_lookup(self, experiment_name, exposed_at, now,
+                       treatment=False):
         # Scope the clock reading to this lookup, not to the last lookup on
         # the thread. A released-signature override can call super(), copy
         # its result and perform nested reads without losing its changes or
-        # moving the outer exposure into the nested read's period.
+        # moving the outer exposure into the nested read's period. Returns
+        # the override's result, the reading the returned slot (or a copy
+        # or wrapper of it) was looked up at in this scope (else None), and
+        # whether that lookup passed an explicit time.
         read = self._switchback_read
         if read is _NO_SWITCHBACK_READ:
             read = self._make_switchback_read()
-        previous = getattr(read, "scope", None)
-        # [name, walk reading, {slot: its latest time}, copy scope token]
-        scope = read.scope = [experiment_name, now, {}, object()]
-        assignment = None
+        # [name, walk reading, {slot: its latest time} or None until the
+        # first switchback lookup, {slot: whether that lookup passed an
+        # explicit time}, nested scopes merged into this one]; the list
+        # itself is the copy scope token.
+        scope = [experiment_name, now, None, None, None]
+        scopes = read.scopes
+        scopes.append(scope)
         try:
             # The released calling convention: get_treatment always passed
             # exposed_at as a keyword (None included), and variable walks and
@@ -1697,25 +1830,13 @@ class Context:
             else:
                 assignment = self.get_assignment(experiment_name,
                                                  exposed_at=exposed_at)
-            return assignment
         finally:
-            read.scope = previous
-            # The reading the returned slot (or a copy of it) was resolved at
-            # in this scope, whichever of the override's super() lookups
-            # produced it (an explicit exposed_at it passed included), for
-            # the caller to expose it at; set last, so no nested read can
-            # replace it before the caller reads it.
-            copied = getattr(assignment, "_copied_lookup", None)
-            if copied is not None and copied[0] is scope[3]:
-                read.resolved = (assignment, copied[1])
-            else:
-                # A non-native wrapper points back to the slot it wrapped.
-                # Native copies must use their own scope token, not fall back
-                # to the source slot's possibly newer lookup.
-                slot = assignment if isinstance(assignment, _SwitchbackAssignment) \
-                    else _switchback_slot(assignment)
-                read.resolved = (assignment, scope[2][slot]) \
-                    if slot in scope[2] else None
+            scopes.pop()
+        if scope[2] is None:
+            # No switchback was looked up in this scope: nothing the
+            # override returns carries a reading from it.
+            return assignment, None, False
+        return (assignment,) + _close_scope(scope, scopes, assignment)
 
     def get_variable_keys(self):
         """Map each variable key to the name of one experiment defining it.
@@ -1941,7 +2062,8 @@ class Context:
         read = self._switchback_read
         if read is _NO_SWITCHBACK_READ:
             read = self._make_switchback_read()
-        scope = getattr(read, "scope", None)
+        scopes = getattr(read, "scopes", None)
+        scope = scopes[-1] if scopes else None
         if scope is not None and scope[0] == experiment_name and \
                 exposed_at is None and now is None:
             # The override passed no time: the outer read's reading holds.
@@ -1989,7 +2111,11 @@ class Context:
                         # under another name (a redirect) is recorded too:
                         # only the slot it returns is ever matched.
                         assignment._lookup_read = read
+                        if scope[2] is None:
+                            scope[2] = {}
+                            scope[3] = {}
                         scope[2][assignment] = now
+                        scope[3][assignment] = exposed_at is not None
                     return assignment
             assignment = self._get_unit_assignment(experiment_name, exposed_at)
             if assignment is not None:
@@ -1999,6 +2125,20 @@ class Context:
     @staticmethod
     def _non_finite(value):
         return isinstance(value, float) and not math.isfinite(value)
+
+    def _scoped_override(self):
+        # A get_assignment override, in a context that has (or had)
+        # switchbacks: its reads get their own timing scope, so a slot, copy
+        # or wrapper it returns keeps its lookup's time and a nested read
+        # cannot move it.
+        # Callers check _had_switchbacks first and inline the class check,
+        # so contexts that never had a switchback pay nothing more and
+        # this only runs for a method assigned on the instance. The class
+        # attribute, unless an instance attribute shadows it.
+        method = self.__dict__.get("get_assignment")
+        if method is None:
+            return type(self).get_assignment is not Context.get_assignment
+        return getattr(method, "__func__", None) is not Context.get_assignment
 
     def _ordinary_non_finite(self, assignment, exposed_at):
         # A non-finite read of an assignment that is not an SDK switchback
@@ -2050,7 +2190,7 @@ class Context:
         try:
             self.data_lock.acquire_write()
             if self._switchback_read is _NO_SWITCHBACK_READ:
-                self._switchback_read = threading.local()
+                self._switchback_read = _SwitchbackRead()
             return self._switchback_read
         finally:
             self.data_lock.release_write()
@@ -2916,12 +3056,11 @@ class Context:
             self.event_lock.release_write()
 
     def _expose_at(self, assignment: Assignment, resolved_at):
-        # A switchback is exposed at the read that resolved it; everything
-        # else goes through _expose(assignment), which subclasses may
-        # override with its one-argument signature.
+        # A switchback is exposed at the read that resolved it (every caller
+        # passes that reading); everything else goes through
+        # _expose(assignment), which subclasses may override with its
+        # one-argument signature.
         if _switchback_slot(assignment) is not None:
-            if resolved_at is None:
-                resolved_at = self._read_time_of(assignment)
             return self._expose_switchback(assignment, resolved_at)
         return self._expose(assignment)
 

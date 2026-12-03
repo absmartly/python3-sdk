@@ -53,7 +53,10 @@ def analysis_field(name):
 # refresh always invalidates the walk, which then retries at its kept
 # reading: the slot resolved at the later reading is neither returned nor
 # exposed. test_walk_double_handoff_after_a_switchback_keeps_the_reading
-# pins the result.
+# pins the result. Also not probed: dropping _read_time_of's slot check.
+# It is only consulted when get_assignment is not overridden, and the
+# native get_assignment returns the very slot its handoff stamped, with no
+# read in between that could stamp another; the check is defensive only.
 MUTANTS = [
     # Cluster order and serving unit.
     ("cluster-order-sorted", SERVING,
@@ -405,17 +408,11 @@ MUTANTS = [
      '            elif now is None:\n                # A refresh may make the name a switchback in between',
      '            elif now is None and self._switchback_names:\n                now = self.clock.millis()\n                assignment = self._unit_first_at(name, now)\n            elif now is None:\n                # A refresh may make the name a switchback in between'),
     ('walk-handoff-only-when-exposing', CONTEXT,
-     '                    elif getattr(self._switchback_read, "explicit", False):\n',
-     '                    elif getattr(self._switchback_read, "explicit", False) or not expose:\n'),
-    ("treatment-retry-exposes-without-time", CONTEXT,
-     "                if assignment.exposed.value or \\\n"
-     "                        self._expose_at(assignment, None):\n"
-     "                    break\n"
-     "        return assignment.variant",
-     "                if assignment.exposed.value or \\\n"
-     "                        self._expose(assignment):\n"
-     "                    break\n"
-     "        return assignment.variant"),
+     '                    elif (scoped_explicit if scoped else\n                          getattr(self._switchback_read, "explicit", False)):\n',
+     '                    elif (scoped_explicit if scoped else\n                          getattr(self._switchback_read, "explicit", False)) or not expose:\n'),
+    ('treatment-retry-exposes-without-time', CONTEXT,
+     '                if assignment.exposed.value or \\\n                        self._expose_at(assignment, resolved_at):\n                    break\n        return assignment.variant',
+     '                if assignment.exposed.value or \\\n                        self._expose(assignment):\n                    break\n        return assignment.variant'),
     ('walk-unit-branch-rereads-clock', CONTEXT,
      '                assignment = self._unit_first_at(name, now)',
      '                assignment = self.get_assignment(name)'),
@@ -503,9 +500,6 @@ MUTANTS = [
     ('variable-walk-reads-per-experiment', CONTEXT,
      '            if name in self._switchback_names:\n                if now is None:\n                    now = self.clock.millis()\n                assignment = self._assignment_at(name, None, now)',
      '            if name in self._switchback_names:\n                now = self.clock.millis()\n                assignment = self._assignment_at(name, None, now)'),
-    ('expose-at-ignores-handoff-time', CONTEXT,
-     '            if resolved_at is None:\n                resolved_at = self._read_time_of(assignment)\n',
-     ''),
     ("attribute-first-wins", CONTEXT,
      "                    (selected is None or set_at >= selected.setAt):",
      "                    (selected is None):"),
@@ -612,9 +606,6 @@ MUTANTS = [
      '            try:\n                queued = self.queue_exposure(view)\n'
      '            finally:\n                read.forwarded = previous\n'
      '            return queued is not False\n'),
-    ("read-time-ignores-its-slot", CONTEXT,
-     "        return read.now if read.slot is assignment else None\n",
-     "        return read.now\n"),
     ("revalidation-records-the-newer-sequence", CONTEXT,
      "        cached.attrs_seq = checked_seq\n",
      "        cached.attrs_seq = self._attrs_seq\n"),
@@ -631,7 +622,7 @@ MUTANTS = [
      '        for _ in range(_MAX_EXPOSURE_ATTEMPTS):\n            now = exposed_at',
      '        for _ in range(1):\n            now = exposed_at'),
     ('treatment-reoffers-exposed-slot', CONTEXT,
-     '            if assignment.exposed.value or \\\n                    self._expose_at(assignment, resolved_at):',
+     '            if done or self._expose_at(assignment, resolved_at):',
      '            if self._expose_at(assignment, resolved_at):'),
     ('hook-retirement-ignored', CONTEXT,
      '                read.forwarded = previous\n'
@@ -642,8 +633,10 @@ MUTANTS = [
      '        checked_seq = self._attrs_seq\n        rule_variant, _ = self._resolve_rule(\n            data, unit_type=serving.unit_type)\n',
      '        rule_variant, _ = self._resolve_rule(\n            data, unit_type=serving.unit_type)\n        checked_seq = self._attrs_seq\n'),
     ('intact-handoff-reresolved', CONTEXT,
-     '        if switchback and self._read_time_of(assignment) is None:\n',
-     '        if switchback:\n'),
+     '            if resolved_at is None:\n'
+     '                return self._switchback_treatment(experiment_name,\n',
+     '            if True:\n'
+     '                return self._switchback_treatment(experiment_name,\n'),
     ('nested-handoff-stale-slot-kept', CONTEXT,
      '                        now = self.clock.millis()\n                        assignment = self._assignment_at(name, None, now)\n',
      '                        now = self.clock.millis()\n'),
@@ -716,20 +709,17 @@ MUTANTS = [
     ("walk-exposes-at-outer-reading", CONTEXT,
      "        resolved_at = candidate_at\n",
      "        resolved_at = now if candidate_at is not None else None\n"),
-    ("peek-shares-the-outer-scope", CONTEXT,
-     "            return self._override_assignment_at(experiment_name, None,\n"
-     "                                                None).variant\n",
-     "            return self.get_assignment(experiment_name).variant\n"),
+    ('peek-shares-the-outer-scope', CONTEXT,
+     '            return self._scoped_lookup(experiment_name, None,\n                                       None)[0].variant\n',
+     '            return self.get_assignment(experiment_name).variant\n'),
     ("walk-unit-branch-time-dropped", CONTEXT,
      "                assignment = self._unit_first_at(name, now)\n"
      "                if _switchback_slot(assignment) is not None:\n"
      "                    candidate_at = self._resolved_time(assignment, now)\n",
      "                assignment = self._unit_first_at(name, now)\n"),
-    ("peek-scope-for-every-name", CONTEXT,
-     "        if experiment_name in self._switchback_names and \\\n"
-     "                getattr(self.get_assignment",
-     "        if True and \\\n"
-     "                getattr(self.get_assignment"),
+    ('peek-without-own-scope', CONTEXT,
+     "            # A peek through an override has its own timing scope, so a\n            # peek it makes while resolving an experiment reads the clock\n            # afresh and never moves the outer read's lookup time.\n            return self._scoped_lookup(",
+     "            # A peek through an override has its own timing scope, so a\n            # peek it makes while resolving an experiment reads the clock\n            # afresh and never moves the outer read's lookup time.\n            return self.get_assignment(experiment_name), None\n            return self._scoped_lookup("),
     ("non-finite-time-served", CONTEXT,
      "            if self._non_finite(now):\n"
      "                # A non-finite time selects no period and cannot be an\n",
@@ -754,9 +744,9 @@ MUTANTS = [
      "    slot = getattr(assignment, \"switchback_slot\", None)\n"
      "    return slot if slot is not None else assignment\n",
      "    return assignment\n"),
-    ("explicit-time-sets-the-walk", CONTEXT,
-     "                    elif getattr(self._switchback_read, \"explicit\", False):\n",
-     "                    elif False:\n"),
+    ('explicit-time-sets-the-walk', CONTEXT,
+     '                    elif (scoped_explicit if scoped else\n                          getattr(self._switchback_read, "explicit", False)):\n',
+     '                    elif False:\n'),
     ("explicit-candidate-time-dropped", CONTEXT,
      "                        candidate_at = handed\n",
      ""),
@@ -785,12 +775,12 @@ MUTANTS = [
     ("scope-keeps-first-time-per-slot", CONTEXT,
      "                        scope[2][assignment] = now\n",
      "                        scope[2].setdefault(assignment, now)\n"),
-    ("copy-does-not-capture-time", CONTEXT,
-     "                clone._copied_lookup = (scope[3], scope[2][self])\n",
-     "                pass\n"),
-    ("copy-ignores-scope", CONTEXT,
-     "            if copied is not None and copied[0] is scope[3]:\n",
-     "            if copied is not None:\n"),
+    ('copy-does-not-capture-time', CONTEXT,
+     '                clone._copied_lookup = (scope, lookups[self],\n                                        scope[3][self])\n',
+     '                pass\n'),
+    ('copy-ignores-scope', CONTEXT,
+     '    if copied is not None and (\n            copied[0] is scope or',
+     '    if copied is not None and (\n            True or'),
     ("only-timed-lookups-recorded", CONTEXT,
      "                    if scope is not None:\n"
      "                        # Keyed by the slot,",
@@ -842,12 +832,9 @@ MUTANTS = [
      "                if type(assignment) is not Assignment and \\\n"
      "                        _switchback_slot(assignment) is not None:\n"
      "                    handed"),
-    ("treatment-retry-skips-new-switchback", CONTEXT,
-     "                if experiment_name in self._switchback_names:\n"
-     "                    return self._switchback_treatment(experiment_name,\n"
-     "                                                      exposed_at)\n"
-     "                assignment = self.get_assignment(experiment_name,\n",
-     "                assignment = self.get_assignment(experiment_name,\n"),
+    ('treatment-retry-skips-new-switchback', CONTEXT,
+     '                if experiment_name in self._switchback_names:\n                    return self._switchback_treatment(experiment_name,\n                                                      exposed_at)\n                # The retry reads',
+     '                # The retry reads'),
     ("direct-queue-skips-cluster-check", CONTEXT,
      "                not self._serves_at(source, exposed_at):\n",
      "                False:\n"),
@@ -858,12 +845,9 @@ MUTANTS = [
      '        "contains": InOperator(),\n', ""),
     ("clock-float-division", "sdk/time/system_clock_utc.py",
      "time.time_ns() // 1_000_000", "int(time.time_ns() / 1_000_000)"),
-    ("treatment-retry-trusts-a-replaced-reading", CONTEXT,
-     "                        _switchback_slot(assignment) is not None and \\\n"
-     "                        self._read_time_of(assignment) is None:\n"
-     "                    return self._switchback_treatment(experiment_name,\n",
-     "                        False:\n"
-     "                    return self._switchback_treatment(experiment_name,\n"),
+    ('treatment-retry-trusts-a-replaced-reading', CONTEXT,
+     '                    resolved_at = scoped_at if scoped \\\n                        else self._read_time_of(assignment)\n                    if resolved_at is None:\n                        return self._switchback_treatment(experiment_name,\n                                                          exposed_at)\n                if self._ordinary_non_finite',
+     '                    resolved_at = scoped_at if scoped \\\n                        else self._read_time_of(assignment)\n                if self._ordinary_non_finite'),
     ("direct-queue-compares-only-the-key", CONTEXT,
      "        return (current.status, current.unit_type, current.cluster_key) == \\\n"
      "            (serving.status, serving.unit_type, serving.cluster_key)\n",
@@ -982,6 +966,67 @@ MUTANTS = [
      "                exposed_at is None and now is None:\n",
      "        if scope is not None and \\\n"
      "                exposed_at is None and now is None:\n"),
+    ('treatment-override-unscoped', CONTEXT,
+     '        scoped = self._had_switchbacks and (\n            type(self) is not Context and\n            type(self).get_assignment is not Context.get_assignment or\n            "get_assignment" in self.__dict__ and self._scoped_override())\n        if scoped:\n            # _scoped_lookup, inlined',
+     '        scoped = False\n        if scoped:\n            # _scoped_lookup, inlined'),
+    ('walk-override-unscoped', CONTEXT,
+     '                scoped = self._had_switchbacks and (\n                    type(self) is not Context and\n                    type(self).get_assignment is not Context.get_assignment or\n                    "get_assignment" in self.__dict__ and self._scoped_override())\n',
+     '                scoped = False\n'),
+    ("scope-forgets-past-switchbacks", CONTEXT,
+     "            if switchbacks:\n"
+     "                self._had_switchbacks = True\n",
+     ""),
+    ("switched-route-drops-pending-holdouts", CONTEXT,
+     "            done = assignment.exposed.value and not (\n"
+     "                assignment.holdouts_pending and\n"
+     "                _switchback_slot(assignment) is None)\n",
+     "            done = assignment.exposed.value\n"),
+    ('treatment-retry-unscoped', CONTEXT,
+     '                if scoped:\n                    assignment, scoped_at, _ = self._scoped_lookup(\n',
+     '                if False:\n                    assignment, scoped_at, _ = self._scoped_lookup(\n'),
+    ('scoped-treatment-drops-the-keyword', CONTEXT,
+     '            try:\n                assignment = self.get_assignment(experiment_name,\n                                                 exposed_at=exposed_at)\n            finally:\n                scopes.pop()\n            scoped_at',
+     '            try:\n                assignment = self.get_assignment(experiment_name)\n            finally:\n                scopes.pop()\n            scoped_at'),
+    ("scoping-cleared-on-refresh", CONTEXT,
+     "            if switchbacks:\n"
+     "                self._had_switchbacks = True\n",
+     "            self._had_switchbacks = bool(switchbacks)\n"),
+    ("set-unit-retires-any-linked-slot", CONTEXT,
+     "                    elif assignment.unit_type == unit_type and \\\n"
+     "                            self._retire(assignment):\n",
+     "                    elif (assignment.unit_type == unit_type or\n"
+     "                          (linked is not None and unit_type in linked)) and \\\n"
+     "                            self._retire(assignment):\n"),
+    ("walk-explicit-from-the-thread", CONTEXT,
+     "                    elif (scoped_explicit if scoped else\n",
+     "                    elif (getattr(self._switchback_read, \"explicit\", False) if scoped else\n"),
+    ("copy-reads-the-outermost-scope", CONTEXT,
+     "            scope = scopes[-1] if scopes else None\n            lookups = scope[2] if",
+     "            scope = scopes[0] if scopes else None\n            lookups = scope[2] if"),
+    ("instance-override-unscoped", CONTEXT,
+     "        return getattr(method, \"__func__\", None) is not Context.get_assignment\n",
+     "        return False\n"),
+    ("scope-leaks-on-exception", CONTEXT,
+     "        finally:\n            scopes.pop()\n        if scope[2] is None:\n",
+     "        except BaseException:\n            raise\n        scopes.pop()\n        if scope[2] is None:\n"),
+    ("native-reads-scoped", CONTEXT,
+     "        scoped = self._had_switchbacks and (\n            type(self) is not Context and\n",
+     "        scoped = self._had_switchbacks and (\n            True or\n"),
+    ("nested-lookups-not-merged", CONTEXT,
+     "    if scopes:\n        # A slot first looked up by a nested read",
+     "    if False:\n        # A slot first looked up by a nested read"),
+    ("nested-copy-scopes-not-matched", CONTEXT,
+     "            copied[0] is scope or scope[4] is not None and\n",
+     "            copied[0] is scope or False and\n"),
+    ("copy-explicitness-dropped", CONTEXT,
+     "        return copied[1], copied[2]\n",
+     "        return copied[1], False\n"),
+    ("untimed-lookup-recorded-explicit", CONTEXT,
+     "                        scope[3][assignment] = exposed_at is not None\n",
+     "                        scope[3][assignment] = True\n"),
+    ("deep-nested-scopes-not-merged", CONTEXT,
+     "        if scope[4] is not None:\n            parent[4].extend(scope[4])\n",
+     ""),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

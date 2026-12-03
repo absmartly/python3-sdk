@@ -4826,5 +4826,91 @@ class ReviewA16439aTest(SwitchbackTestCase):
         self.assertEqual([], self.published_exposures(context))
 
 
+class SwitchbackHookScopeTest(SwitchbackTestCase):
+    def test_slotted_wrapper_can_be_forwarded(self):
+        from sdk.context import Context
+
+        class Wrapper:
+            __slots__ = ("slot", "exposedAt")
+
+            def __init__(self, slot):
+                self.slot = slot
+                self.exposedAt = slot.exposedAt
+
+            def __getattr__(self, name):
+                return getattr(self.slot, name)
+
+            def __copy__(self):
+                return Wrapper(self.slot)
+
+        class Forwarding(Context):
+            def get_assignment(self, experiment_name, exposed_at=None):
+                return Wrapper(super().get_assignment(experiment_name,
+                                                        exposed_at))
+
+            def queue_exposure(self, assignment):
+                return super().queue_exposure(assignment)
+
+        for api, args in (("get_treatment", ("exp_sb",)),
+                          ("get_variable_value", ("sb.arm", -1))):
+            with self.subTest(api=api):
+                self.clock.now = ANCHOR + 5
+                context = self.subclass_context(Forwarding, [switchback()])
+                self.client.published.clear()
+                self.assertEqual(EXPECTED_2_ARMS[0],
+                                 getattr(context, api)(*args))
+                self.assertEqual([(EXPECTED_2_ARMS[0], ANCHOR + 5)],
+                                 [(e[3], e[4]) for e in
+                                  self.published_exposures(context)])
+
+    def test_only_the_original_view_during_the_hook_can_skip_attribution(self):
+        import copy
+
+        for mode in ("saved", "copied", "raised"):
+            with self.subTest(mode=mode):
+                self.clock.now = ANCHOR + 5
+                context = self.create_context([switchback()])
+                queue = context.queue_exposure
+                views = []
+
+                def hook(view):
+                    views.append(view)
+                    self.refresh_to(context, unit_twin(1, "exp_sb"))
+                    if mode == "copied":
+                        queue(copy.copy(view))
+                    elif mode == "raised":
+                        raise ValueError("hook declined")
+
+                context.queue_exposure = hook
+                if mode == "raised":
+                    with self.assertRaisesRegex(ValueError, "hook declined"):
+                        context.get_treatment("exp_sb")
+                else:
+                    context.get_treatment("exp_sb")
+                queue(views[0])
+                self.assertFalse(views[0].exposed.value)
+                self.assertEqual([], self.published_exposures(context))
+
+    def test_a_linked_unit_added_by_the_hook_requires_attribution_again(self):
+        self.clock.now = ANCHOR + 5
+        context = self.create_context([switchback(switchbackClusters=clusters(
+            UNIT_TYPE, CLUSTER_PATH, "late_id", "late_key"))],
+            attributes={"late_key": "different"})
+        queue = context.queue_exposure
+        views = []
+
+        def hook(view):
+            views.append(view)
+            context.set_unit("late_id", "linked")
+            return queue(view)
+
+        context.queue_exposure = hook
+        context.get_treatment("exp_sb")
+        self.assertEqual(1, len(views))
+        self.assertFalse(views[0].switchback_slot.retired)
+        self.assertFalse(views[0].exposed.value)
+        self.assertEqual([], self.published_exposures(context))
+
+
 if __name__ == "__main__":
     unittest.main()

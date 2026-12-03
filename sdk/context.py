@@ -2992,6 +2992,7 @@ class Context:
                 return True
             finally:
                 self.event_lock.release_write()
+        units_seq = self._units_seq
         exposed_at = self._switchback_exposed_at(
             source, resolved_at if resolved_at is not None
             else self.clock.millis())
@@ -3010,12 +3011,18 @@ class Context:
                 self.event_lock.release_write()
             view = copy.copy(assignment)
             view.exposedAt = exposed_at
-            # The time this read already attributed to the slot's cluster
-            # (see _switchback_exposed_at): a hook that forwards the view
-            # unchanged is not checked again against a definition a refresh
-            # has since replaced.
-            view._issued_at = exposed_at
-            self.queue_exposure(view)
+            # Only the active hook invocation may forward its original
+            # view at the time this read attributed. Keep the record off
+            # the customer object and restore it after nested hooks.
+            read = self._switchback_read
+            if read is _NO_SWITCHBACK_READ:
+                read = self._make_switchback_read()
+            previous = getattr(read, "forwarded", None)
+            read.forwarded = (view, source, exposed_at, units_seq)
+            try:
+                self.queue_exposure(view)
+            finally:
+                read.forwarded = previous
             return assignment.exposed.value or not source.retired
         return self._queue_exposure_at(assignment, exposed_at) is not False
 
@@ -3269,10 +3276,13 @@ class Context:
         if exposed_at is None:
             exposed_at = self.clock.millis()
         source = _source(assignment)
-        issued = getattr(assignment, "_issued_at", None)
+        issued = getattr(self._switchback_read, "forwarded", None)
+        forwarded = issued is not None and issued[0] is assignment and \
+            issued[1] is source and issued[2] == exposed_at and \
+            issued[3] == self._units_seq
         if not source.retired and not source.switchback_silent and \
                 not self._non_finite(exposed_at) and \
-                (issued is None or issued != exposed_at) and \
+                not forwarded and \
                 not self._serves_at(source, exposed_at):
             return None
         return self._queue_exposure_at(assignment, exposed_at)

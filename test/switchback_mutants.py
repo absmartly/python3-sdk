@@ -606,8 +606,12 @@ MUTANTS = [
      "                if False:\n"
      "                    # A refresh made the name a switchback after the routing\n"),
     ('hook-decline-is-retirement', CONTEXT,
-     '            self.queue_exposure(view)\n            return assignment.exposed.value or not source.retired\n',
-     '            return self.queue_exposure(view) is not False\n'),
+     '            try:\n                self.queue_exposure(view)\n'
+     '            finally:\n                read.forwarded = previous\n'
+     '            return assignment.exposed.value or not source.retired\n',
+     '            try:\n                queued = self.queue_exposure(view)\n'
+     '            finally:\n                read.forwarded = previous\n'
+     '            return queued is not False\n'),
     ("read-time-ignores-its-slot", CONTEXT,
      "        return read.now if read.slot is assignment else None\n",
      "        return read.now\n"),
@@ -630,8 +634,10 @@ MUTANTS = [
      '            if assignment.exposed.value or \\\n                    self._expose_at(assignment, resolved_at):',
      '            if self._expose_at(assignment, resolved_at):'),
     ('hook-retirement-ignored', CONTEXT,
-     '            self.queue_exposure(view)\n            return assignment.exposed.value or not source.retired\n',
-     '            self.queue_exposure(view)\n            return True\n'),
+     '                read.forwarded = previous\n'
+     '            return assignment.exposed.value or not source.retired\n',
+     '                read.forwarded = previous\n'
+     '            return True\n'),
     ('rule-callback-stamp-too-late', CONTEXT,
      '        checked_seq = self._attrs_seq\n        rule_variant, _ = self._resolve_rule(\n            data, unit_type=serving.unit_type)\n',
      '        rule_variant, _ = self._resolve_rule(\n            data, unit_type=serving.unit_type)\n        checked_seq = self._attrs_seq\n'),
@@ -871,11 +877,20 @@ MUTANTS = [
      "                return True\n"
      "            current = self._resolve_switchback_serving(experiment,\n"),
     ("forwarded-view-rechecked", CONTEXT,
-     "                (issued is None or issued != exposed_at) and \\\n",
-     ""),
+     "                not forwarded and \\\n", ""),
     ("retimed-view-not-rechecked", CONTEXT,
-     "                (issued is None or issued != exposed_at) and \\\n",
-     "                issued is None and \\\n"),
+     "            issued[1] is source and issued[2] == exposed_at and \\\n",
+     "            issued[1] is source and \\\n"),
+    ("copied-view-not-rechecked", CONTEXT,
+     "        forwarded = issued is not None and issued[0] is assignment and \\\n",
+     "        forwarded = issued is not None and \\\n"),
+    ("saved-view-not-rechecked", CONTEXT,
+     "                read.forwarded = previous\n",
+     "                pass\n"),
+    ("forwarding-ignores-new-linked-unit", CONTEXT,
+     "            issued[1] is source and issued[2] == exposed_at and \\\n"
+     "            issued[3] == self._units_seq\n",
+     "            issued[1] is source and issued[2] == exposed_at\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

@@ -792,11 +792,10 @@ MUTANTS = [
      "            if copied is not None and copied[0] is scope[3]:\n",
      "            if copied is not None:\n"),
     ("only-timed-lookups-recorded", CONTEXT,
-     "                    if scope is not None and scope[0] == experiment_name:\n"
-     "                        assignment._lookup_read = read\n",
-     "                    if scope is not None and scope[0] == experiment_name"
-     " and \\\n                            exposed_at is not None:\n"
-     "                        assignment._lookup_read = read\n"),
+     "                    if scope is not None:\n"
+     "                        # Keyed by the slot,",
+     "                    if scope is not None and exposed_at is not None:\n"
+     "                        # Keyed by the slot,"),
     ("queue-accepts-silent-switchback", CONTEXT,
      "        if source.switchback_silent or self._non_finite(exposed_at):\n",
      "        if self._non_finite(exposed_at):\n"),
@@ -962,6 +961,16 @@ MUTANTS = [
      "            _switchback_slot(assignment) is None\n",
      "        return exposed_at is not None and self._non_finite(exposed_at) and \\\n"
      "            getattr(assignment, \"switchback_slot\", None) is None\n"),
+    ("redirected-lookup-not-recorded", CONTEXT,
+     "                    if scope is not None:\n"
+     "                        # Keyed by the slot,",
+     "                    if scope is not None and scope[0] == experiment_name:\n"
+     "                        # Keyed by the slot,"),
+    ("retry-serves-the-stale-arm", CONTEXT,
+     "                if self._ordinary_non_finite(assignment, exposed_at):\n"
+     "                    return assignment.variant\n",
+     "                if self._ordinary_non_finite(assignment, exposed_at):\n"
+     "                    return 1 - assignment.variant\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

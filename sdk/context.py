@@ -1984,7 +1984,10 @@ class Context:
                     # A time the caller passed (an override's exposed_at)
                     # governs this slot only, never a shared walk reading.
                     read.explicit = exposed_at is not None
-                    if scope is not None and scope[0] == experiment_name:
+                    if scope is not None:
+                        # Keyed by the slot, so a lookup the override makes
+                        # under another name (a redirect) is recorded too:
+                        # only the slot it returns is ever matched.
                         assignment._lookup_read = read
                         scope[2][assignment] = now
                     return assignment

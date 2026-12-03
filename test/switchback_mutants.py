@@ -870,6 +870,12 @@ MUTANTS = [
      "            if experiment is None or experiment.switchback is None:\n"
      "                return True\n"
      "            current = self._resolve_switchback_serving(experiment,\n"),
+    ("forwarded-view-rechecked", CONTEXT,
+     "                (issued is None or issued != exposed_at) and \\\n",
+     ""),
+    ("retimed-view-not-rechecked", CONTEXT,
+     "                (issued is None or issued != exposed_at) and \\\n",
+     "                issued is None and \\\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

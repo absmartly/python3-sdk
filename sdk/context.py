@@ -3010,6 +3010,11 @@ class Context:
                 self.event_lock.release_write()
             view = copy.copy(assignment)
             view.exposedAt = exposed_at
+            # The time this read already attributed to the slot's cluster
+            # (see _switchback_exposed_at): a hook that forwards the view
+            # unchanged is not checked again against a definition a refresh
+            # has since replaced.
+            view._issued_at = exposed_at
             self.queue_exposure(view)
             return assignment.exposed.value or not source.retired
         return self._queue_exposure_at(assignment, exposed_at) is not False
@@ -3264,8 +3269,10 @@ class Context:
         if exposed_at is None:
             exposed_at = self.clock.millis()
         source = _source(assignment)
+        issued = getattr(assignment, "_issued_at", None)
         if not source.retired and not source.switchback_silent and \
                 not self._non_finite(exposed_at) and \
+                (issued is None or issued != exposed_at) and \
                 not self._serves_at(source, exposed_at):
             return None
         return self._queue_exposure_at(assignment, exposed_at)

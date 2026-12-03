@@ -4786,5 +4786,45 @@ class Review2849a31Test(SwitchbackTestCase):
                 self.assertEqual(0, context.get_pending_count())
 
 
+class ReviewA16439aTest(SwitchbackTestCase):
+    def forwarding_context(self, retime=None):
+        # A queue_exposure override that refreshes exp_sb to a unit
+        # definition and then forwards the SDK's view, unchanged or with
+        # another time.
+        from sdk.context import Context
+        test = self
+
+        class Forwarding(Context):
+            def queue_exposure(self, assignment):
+                if getattr(assignment, "switchback", False):
+                    test.refresh_to(self, unit_twin(1, "exp_sb"))
+                    if retime is not None:
+                        assignment.exposedAt = retime
+                return super().queue_exposure(assignment)
+
+        self.clock.now = ANCHOR + 5
+        return self.subclass_context(Forwarding, [switchback()])
+
+    def test_a_forwarded_view_keeps_its_exposure_after_a_refresh(self):
+        for api, args in (("get_treatment", ("exp_sb",)),
+                          ("get_variable_value", ("sb.arm", -1))):
+            with self.subTest(api=api):
+                self.client.published.clear()
+                context = self.forwarding_context()
+                self.assertEqual(EXPECTED_2_ARMS[0],
+                                 getattr(context, api)(*args))
+                self.assertEqual([("exp_sb", EXPECTED_2_ARMS[0],
+                                   ANCHOR + 5)],
+                                 [(e[1], e[3], e[4]) for e in
+                                  self.published_exposures(context)])
+
+    def test_a_retimed_forwarded_view_is_checked_again(self):
+        # The hook moves the view to a time the replaced definition cannot
+        # attribute: rejected, as a direct queue of the stale slot is.
+        context = self.forwarding_context(retime=ANCHOR + 6)
+        self.assertEqual(EXPECTED_2_ARMS[0], context.get_treatment("exp_sb"))
+        self.assertEqual([], self.published_exposures(context))
+
+
 if __name__ == "__main__":
     unittest.main()

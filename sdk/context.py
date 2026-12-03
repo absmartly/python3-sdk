@@ -127,6 +127,9 @@ class _SwitchbackAssignment(Assignment):
     _copied_lookup = None
     _schedule = None
     _period = None
+    # The unit types whose presence decides the slot's serving: the
+    # cluster map's sources, or the declared unitType on the legacy path.
+    _linked_types = None
 
     def __copy__(self):
         clone = object.__new__(type(self))
@@ -2393,6 +2396,12 @@ class Context:
             assignment.switchback_generation = switchback.generation
             assignment._schedule = switchback
             assignment._period = period
+            if switchback.sources is not None:
+                assignment._linked_types = switchback.sources[0]
+            elif isinstance(data.unitType, str):
+                assignment._linked_types = (data.unitType,)
+            else:
+                assignment._linked_types = ()
             # Within one period slot the serving unit and cluster key are
             # read once: a slot replaced in the same epoch, for example after
             # set_attribute changed the audience, keeps its cluster.
@@ -3289,11 +3298,13 @@ class Context:
 
     def _linked_units(self, slot):
         # The slot's linked unit types that are set: only these can change
-        # the cluster an exposure is attributed to.
-        schedule = slot._schedule
-        if schedule is None or schedule.sources is None:
+        # the cluster an exposure is attributed to. On the legacy path (no
+        # readable cluster map) that is the declared unitType, which the
+        # legacy serving reads.
+        linked = slot._linked_types
+        if linked is None:
             return None
-        return frozenset(unit_type for unit_type in schedule.sources[0]
+        return frozenset(unit_type for unit_type in linked
                          if unit_type in self.units)
 
     def _serves_at(self, slot, exposed_at):

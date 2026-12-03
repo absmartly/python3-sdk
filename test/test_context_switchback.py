@@ -5044,5 +5044,48 @@ class ReviewE041aedTest(SwitchbackTestCase):
                                   self.published_exposures(context)])
 
 
+class Review2a819b9Test(SwitchbackTestCase):
+    def legacy_forwarding_context(self, add_unit):
+        # Legacy path (no cluster map), no store_id, an override to arm 1.
+        # The hook sets the override to 0, peeks (replacing the cached
+        # slot, so set_unit cannot retire the original), adds a unit and
+        # forwards the original view unchanged.
+        from sdk.context import Context
+
+        class Forwarding(Context):
+            def queue_exposure(self, assignment):
+                if getattr(assignment, "switchback", False) and \
+                        self.get_override("exp_sb") == 1:
+                    self.set_override("exp_sb", 0)
+                    self.peek_treatment("exp_sb")
+                    self.set_unit(*add_unit)
+                return super().queue_exposure(assignment)
+
+        self.clock.now = ANCHOR + 5
+        return self.subclass_context(
+            Forwarding, [switchback(switchbackClusters=None)],
+            units={}, overrides={"exp_sb": 1})
+
+    def test_a_legacy_view_is_rechecked_when_its_unit_is_added(self):
+        for api, args in (("get_treatment", ("exp_sb",)),
+                          ("get_variable_value", ("sb.arm", -1))):
+            with self.subTest(api=api):
+                self.client.published.clear()
+                context = self.legacy_forwarding_context(
+                    (UNIT_TYPE, UID))
+                getattr(context, api)(*args)
+                getattr(context, api)(*args)
+                self.assertEqual([("exp_sb", UNIT_TYPE, 0, ANCHOR + 5)],
+                                 [(e[1], e[2], e[3], e[4]) for e in
+                                  self.published_exposures(context)])
+
+    def test_a_legacy_view_survives_an_unrelated_unit(self):
+        context = self.legacy_forwarding_context(("visitor_id", "v1"))
+        context.get_treatment("exp_sb")
+        self.assertEqual([("exp_sb", 1, ANCHOR + 5)],
+                         [(e[1], e[3], e[4]) for e in
+                          self.published_exposures(context)])
+
+
 if __name__ == "__main__":
     unittest.main()

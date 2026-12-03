@@ -899,9 +899,14 @@ MUTANTS = [
      "            issued[3] == self._linked_units(source)\n",
      "            issued[3] == frozenset(self.units)\n"),
     ("linked-units-ignore-the-sources", CONTEXT,
-     "        return frozenset(unit_type for unit_type in schedule.sources[0]\n"
+     "        return frozenset(unit_type for unit_type in linked\n"
      "                         if unit_type in self.units)\n",
      "        return None\n"),
+    ("legacy-slot-links-no-unit", CONTEXT,
+     "            elif isinstance(data.unitType, str):\n"
+     "                assignment._linked_types = (data.unitType,)\n",
+     "            elif False:\n"
+     "                assignment._linked_types = (data.unitType,)\n"),
     ("direct-queue-ignores-the-schedule", CONTEXT,
      "            if experiment is None or experiment.switchback is None or \\\n"
      "                    experiment.switchback.generation != \\\n"

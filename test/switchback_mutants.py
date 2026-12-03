@@ -815,6 +815,20 @@ MUTANTS = [
      "                    assignment, exposed_at if exposed_at is not None\n"
      "                    else self.clock.millis())\n",
      "                    assignment, exposed_at or self.clock.millis())\n"),
+    ("slot-predicate-trusts-any-value", CONTEXT,
+     "    if isinstance(slot, _SwitchbackAssignment):\n        return slot\n",
+     "    if slot is not None:\n        return slot\n"),
+    ("queue-skips-assignment-typed-copies", CONTEXT,
+     "            if (type(assignment) is not Assignment or\n"
+     "                    assignment.switchback_slot is not None) and \\\n",
+     "            if type(assignment) is not Assignment and \\\n"),
+    ("treatment-skips-assignment-typed-copies", CONTEXT,
+     "        switchback = (type(assignment) is not Assignment or\n"
+     "                      assignment.switchback_slot is not None) and \\\n",
+     "        switchback = type(assignment) is not Assignment and \\\n"),
+    ("serializer-strips-event-subclass", SERIALIZER,
+     "        if not isinstance(publish_event, PublishEvent):\n",
+     "        if type(publish_event) is not PublishEvent:\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

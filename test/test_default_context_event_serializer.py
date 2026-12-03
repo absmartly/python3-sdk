@@ -119,6 +119,20 @@ class NullValueSerializationTest(unittest.TestCase):
         self.assertEqual({"city": None, "tags": [None]},
                          body["attributes"][0]["value"])
 
+    def test_an_event_subclass_keeps_caller_nulls(self):
+        class CustomEvent(PublishEvent):
+            pass
+
+        event = CustomEvent()
+        event.publishedAt = 1
+        goal = GoalAchievement()
+        goal.name = "purchase"
+        goal.achievedAt = 2
+        goal.properties = {"amount": None}
+        event.goals = [goal]
+        self.assertEqual({"amount": None},
+                         self.serialize(event)["goals"][0]["properties"])
+
     def test_null_fields_of_the_event_and_its_entries_are_left_out(self):
         event = PublishEvent()
         event.publishedAt = 1

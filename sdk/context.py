@@ -1468,7 +1468,8 @@ class Context:
                 # get_assignment's handoff resolved it, and its reading is
                 # the walk's if it is that slot's.
                 assignment = self.get_assignment(name)
-                if type(assignment) is not Assignment and \
+                if (type(assignment) is not Assignment or
+                        assignment.switchback_slot is not None) and \
                         _switchback_slot(assignment) is not None:
                     handed = self._read_time_of(assignment)
                     if handed is None:
@@ -1582,7 +1583,11 @@ class Context:
         # by get_assignment; _expose_at exposes it at the reading that
         # handoff took for this slot, else resolves it afresh.
         assignment = self.get_assignment(experiment_name, exposed_at=exposed_at)
-        switchback = type(assignment) is not Assignment and \
+        # An ordinary assignment takes one attribute read; anything else
+        # (a wrapper or an Assignment copy an override returns) is checked
+        # for the SDK slot it came from.
+        switchback = (type(assignment) is not Assignment or
+                      assignment.switchback_slot is not None) and \
             _switchback_slot(assignment) is not None
         if switchback and self._read_time_of(assignment) is None:
             return self._switchback_treatment(experiment_name, exposed_at)
@@ -3224,7 +3229,8 @@ class Context:
         try:
             self.event_lock.acquire_write()
             self.check_not_closed()
-            if type(assignment) is not Assignment and \
+            if (type(assignment) is not Assignment or
+                    assignment.switchback_slot is not None) and \
                     _switchback_slot(assignment) is not None:
                 exposed_at = assignment.exposedAt
                 exposure = self._accept_switchback_exposure(

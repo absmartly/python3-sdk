@@ -4439,17 +4439,38 @@ class WrappedUnitAssignmentTest(SwitchbackTestCase):
 
 
 class WrappedSwitchbackAssignmentTest(SwitchbackTestCase):
-    def wrapped_context(self, **kwargs):
+    shape = "namespace"
+
+    def wrap(self, slot):
         from types import SimpleNamespace
+
+        class Custom(Assignment):
+            pass
+
+        if self.shape == "namespace":
+            return SimpleNamespace(**vars(slot))
+        wrapper = Assignment() if self.shape == "assignment" else Custom()
+        wrapper.__dict__.update(vars(slot))
+        return wrapper
+
+    def wrapped_context(self, **kwargs):
         from sdk.context import Context
+        wrap = self.wrap
 
         class Wrapped(Context):
             def get_assignment(self, experiment_name, exposed_at=None):
                 slot = super().get_assignment(experiment_name, ANCHOR + 7)
-                return SimpleNamespace(**vars(slot))
+                return wrap(slot)
 
         self.clock.now = ANCHOR
         return self.subclass_context(Wrapped, [switchback()], **kwargs)
+
+    def run(self, result=None):
+        # Every wrapper shape an override can return: a plain object, an
+        # Assignment copy and a customer Assignment subclass.
+        for shape in ("namespace", "assignment", "subclass"):
+            self.shape = shape
+            super().run(result)
 
     def test_wrapped_switchback_reads_keep_the_resolved_period(self):
         for api in ("get_treatment", "get_variable_value", "peek_treatment",
@@ -4493,6 +4514,58 @@ class WrappedSwitchbackAssignmentTest(SwitchbackTestCase):
         self.assertIs(False, context.queue_exposure(slot))
         self.assertFalse(slot.exposed.value)
         self.assertEqual([], self.published_exposures(context))
+
+
+class SwitchbackSlotMarkerTest(SwitchbackTestCase):
+    def test_a_customer_switchback_slot_value_is_an_ordinary_assignment(self):
+        from sdk.context import Context
+
+        class Marked(Context):
+            def get_assignment(self, experiment_name, exposed_at=None):
+                slot = super().get_assignment(experiment_name, exposed_at)
+                slot.switchback_slot = "marker"
+                return slot
+
+        for api, args in (("get_treatment", ("exp_unit",)),
+                          ("get_variable_value", ("sb.arm", -1))):
+            with self.subTest(api=api):
+                self.client.published.clear()
+                context = self.subclass_context(
+                    Marked, [unit_twin()], overrides={"exp_unit": 1})
+                self.assertEqual(1, getattr(context, api)(*args))
+                self.assertEqual([(1, ANCHOR)],
+                                 [(e[3], e[4]) for e in
+                                  self.published_exposures(context)])
+
+    def test_an_assignment_copy_after_a_refresh_handoff_stays_silent(self):
+        from sdk.context import Context
+
+        class Copying(Context):
+            def get_assignment(self, experiment_name, exposed_at=None):
+                slot = super().get_assignment(experiment_name, exposed_at)
+                wrapper = Assignment()
+                wrapper.__dict__.update(vars(slot))
+                return wrapper
+
+        for kwargs in ({"units": {}}, {"cluster_attribute": False}):
+            with self.subTest(kwargs=kwargs):
+                self.client.published.clear()
+                self.clock.now = ANCHOR + 5
+                context = self.subclass_context(
+                    Copying, [unit_twin(1, "exp_sb")], **kwargs)
+                self.refresh_to(context, switchback())
+                context._switchback_names = frozenset()
+                offered = []
+                queue = context.queue_exposure
+
+                def record(assignment):
+                    offered.append(assignment.name)
+                    return queue(assignment)
+
+                context.queue_exposure = record
+                self.assertEqual(0, context.get_treatment("exp_sb"))
+                self.assertEqual([], offered)
+                self.assertEqual([], self.published_exposures(context))
 
 
 if __name__ == "__main__":

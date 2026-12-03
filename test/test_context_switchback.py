@@ -5217,12 +5217,37 @@ class NonFiniteUnitExposureTest(SwitchbackTestCase):
         # exp_sb was a switchback (its epoch keeps the switchback route) and
         # a refresh made it an ordinary full-on experiment with a holdout. A
         # non-finite read serves the variant and publishes neither the
-        # experiment nor the holdout; a later valid read publishes both.
-        for value in (math.inf, -math.inf, math.nan):
-            with self.subTest(value=value):
+        # experiment nor the holdout, also when an override returns the
+        # ordinary assignment as an Assignment subclass copy or a wrapper;
+        # a later valid read publishes both.
+        from types import SimpleNamespace
+        from sdk.context import Context
+
+        class Custom(Assignment):
+            pass
+
+        def subclass_copy(assignment):
+            copied = Custom()
+            copied.__dict__.update(vars(assignment))
+            return copied
+
+        shapes = {"native": None, "subclass": subclass_copy,
+                  "wrapper": lambda a: SimpleNamespace(**vars(a))}
+        for (name, shape), value in ((s, v) for s in shapes.items()
+                                     for v in (math.inf, -math.inf,
+                                               math.nan)):
+            with self.subTest(shape=name, value=value):
+                class Override(Context):
+                    def get_assignment(self, experiment_name,
+                                       exposed_at=None):
+                        slot = super().get_assignment(experiment_name,
+                                                      exposed_at)
+                        return shape(slot) if shape is not None and \
+                            not slot.switchback else slot
+
                 self.client.published.clear()
                 self.clock.now = ANCHOR + 5
-                context = self.create_context([switchback()])
+                context = self.subclass_context(Override, [switchback()])
                 context.peek_treatment("exp_sb")
                 self.refresh_to(context, unit_twin(
                     1, "exp_sb", fullOnVariant=1, holdoutIds=[11]),
@@ -5236,6 +5261,67 @@ class NonFiniteUnitExposureTest(SwitchbackTestCase):
                     [("exp_sb", ANCHOR + 10), ("holdout_a", ANCHOR + 10)],
                     sorted((e[1], e[4]) for e in
                            self.published_exposures(context)))
+
+    def test_a_switchback_override_pinning_a_finite_time_still_exposes(self):
+        # A genuine switchback slot keeps its own reading: an override that
+        # pins every lookup of exp_sb at +7 exposes at +7 even when the read
+        # passes a non-finite time.
+        from sdk.context import Context
+
+        class Pin(Context):
+            def get_assignment(self, experiment_name, exposed_at=None):
+                return super().get_assignment(experiment_name,
+                                              exposed_at=ANCHOR + 7)
+
+        for value in (math.inf, -math.inf, math.nan):
+            with self.subTest(value=value):
+                self.client.published.clear()
+                self.clock.now = ANCHOR + 5
+                context = self.subclass_context(Pin, [switchback()])
+                variant = context.get_treatment("exp_sb", exposed_at=value)
+                self.assertEqual([("exp_sb", variant, ANCHOR + 7)],
+                                 [(e[1], e[3], e[4]) for e in
+                                  self.published_exposures(context)])
+
+    def test_a_retry_that_resolves_an_ordinary_assignment_publishes_nothing(self):
+        # The override redirects the ordinary name x to exp_sb's switchback
+        # slot until the hook retires it (set_unit of its linked unit), then
+        # returns x's own assignment: the retry serves x's variant and, on a
+        # non-finite read, queues neither x nor its holdout.
+        from sdk.context import Context
+
+        for value in (math.inf, -math.inf, math.nan):
+            with self.subTest(value=value):
+                class Redirect(Context):
+                    redirect = True
+
+                    def get_assignment(self, experiment_name,
+                                       exposed_at=None):
+                        if experiment_name == "x" and self.redirect:
+                            return super().get_assignment("exp_sb")
+                        return super().get_assignment(experiment_name,
+                                                      exposed_at)
+
+                    def queue_exposure(self, assignment):
+                        if getattr(assignment, "switchback", False) and \
+                                self.redirect:
+                            self.redirect = False
+                            self.set_unit(UNIT_TYPE, "uid2")
+                            return False
+                        return super().queue_exposure(assignment)
+
+                self.client.published.clear()
+                self.clock.now = ANCHOR + 5
+                context = self.subclass_context(
+                    Redirect,
+                    [switchback(), unit_twin(2, "x", unitType="visitor",
+                                             holdoutIds=[11])],
+                    holdouts=[sb_holdout([0.0, 1.0])],
+                    units={"visitor": "v1"}, overrides={"exp_sb": 1})
+                expected = context.peek_treatment("x")
+                self.assertEqual(expected, context.get_treatment(
+                    "x", exposed_at=value))
+                self.assertEqual(0, context.get_pending_count())
 
     def test_a_finite_time_is_still_used_as_given(self):
         self.clock.now = ANCHOR + 5

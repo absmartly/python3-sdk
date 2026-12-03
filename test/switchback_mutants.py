@@ -940,10 +940,23 @@ MUTANTS = [
      "        if exposed_at is not None and \\\n"
      "                self._non_finite(exposed_at):\n"),
     ("handoff-exposes-ordinary-non-finite-read", CONTEXT,
-     "            if exposed_at is not None and self._non_finite(exposed_at) and \\\n"
-     "                    (type(assignment) is Assignment and\n",
-     "            if False and \\\n"
-     "                    (type(assignment) is Assignment and\n"),
+     "            if self._ordinary_non_finite(assignment, exposed_at):\n"
+     "                # The handoff resolved",
+     "            if False:\n"
+     "                # The handoff resolved"),
+    ("retry-exposes-ordinary-non-finite-read", CONTEXT,
+     "                if self._ordinary_non_finite(assignment, exposed_at):\n"
+     "                    return assignment.variant\n",
+     ""),
+    ("non-finite-suppresses-switchback-slots", CONTEXT,
+     "        return exposed_at is not None and self._non_finite(exposed_at) and \\\n"
+     "            _switchback_slot(assignment) is None\n",
+     "        return exposed_at is not None and self._non_finite(exposed_at)\n"),
+    ("non-finite-ignores-copies-and-wrappers", CONTEXT,
+     "        return exposed_at is not None and self._non_finite(exposed_at) and \\\n"
+     "            _switchback_slot(assignment) is None\n",
+     "        return exposed_at is not None and self._non_finite(exposed_at) and \\\n"
+     "            type(assignment) is Assignment\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

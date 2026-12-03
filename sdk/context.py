@@ -1622,6 +1622,8 @@ class Context:
                         self._read_time_of(assignment) is None:
                     return self._switchback_treatment(experiment_name,
                                                       exposed_at)
+                if self._ordinary_non_finite(assignment, exposed_at):
+                    return assignment.variant
                 if assignment.exposed.value or \
                         self._expose_at(assignment, None):
                     break
@@ -1637,13 +1639,9 @@ class Context:
                 self.clock.millis()
             assignment = self._assignment_at(experiment_name, exposed_at, now,
                                              treatment=True)
-            if exposed_at is not None and self._non_finite(exposed_at) and \
-                    (type(assignment) is Assignment and
-                     assignment.switchback_slot is None or
-                     _switchback_slot(assignment) is None):
+            if self._ordinary_non_finite(assignment, exposed_at):
                 # The handoff resolved an ordinary assignment (a refresh
-                # made the name one): a non-finite read publishes nothing
-                # for it, as an ordinary get_treatment does.
+                # made the name one): published nothing, as get_treatment.
                 return assignment.variant
             resolved_at = self._resolved_time(assignment, now)
             if assignment.exposed.value or \
@@ -1998,6 +1996,13 @@ class Context:
     @staticmethod
     def _non_finite(value):
         return isinstance(value, float) and not math.isfinite(value)
+
+    def _ordinary_non_finite(self, assignment, exposed_at):
+        # A non-finite read of an assignment that is not an SDK switchback
+        # slot (or a copy or wrapper of one) publishes nothing: no time to
+        # stamp it with. A switchback slot keeps its own reading.
+        return exposed_at is not None and self._non_finite(exposed_at) and \
+            _switchback_slot(assignment) is None
 
     @staticmethod
     def _silent_control(experiment_name):

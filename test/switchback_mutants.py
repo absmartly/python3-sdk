@@ -853,6 +853,23 @@ MUTANTS = [
      '        "contains": InOperator(),\n', ""),
     ("clock-float-division", "sdk/time/system_clock_utc.py",
      "time.time_ns() // 1_000_000", "int(time.time_ns() / 1_000_000)"),
+    ("treatment-retry-trusts-a-replaced-reading", CONTEXT,
+     "                        _switchback_slot(assignment) is not None and \\\n"
+     "                        self._read_time_of(assignment) is None:\n"
+     "                    return self._switchback_treatment(experiment_name,\n",
+     "                        False:\n"
+     "                    return self._switchback_treatment(experiment_name,\n"),
+    ("direct-queue-compares-only-the-key", CONTEXT,
+     "        return (current.status, current.unit_type, current.cluster_key) == \\\n"
+     "            (serving.status, serving.unit_type, serving.cluster_key)\n",
+     "        return current.cluster_key == serving.cluster_key\n"),
+    ("direct-queue-accepts-a-replaced-definition", CONTEXT,
+     "            if experiment is None or experiment.switchback is None:\n"
+     "                return False\n"
+     "            current = self._resolve_switchback_serving(experiment,\n",
+     "            if experiment is None or experiment.switchback is None:\n"
+     "                return True\n"
+     "            current = self._resolve_switchback_serving(experiment,\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

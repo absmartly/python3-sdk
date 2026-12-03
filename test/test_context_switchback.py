@@ -4703,5 +4703,88 @@ class Review965b4f3Test(SwitchbackTestCase):
                           self.published_exposures(context)])
 
 
+class Review2849a31Test(SwitchbackTestCase):
+    def test_a_retry_handoff_whose_reading_was_replaced_resolves_again(self):
+        # The first unit attempt is retired by set_unit. The retry's own
+        # get_assignment refreshes exp_sb into a switchback, gets the handed
+        # off slot, then reads another switchback after the period ended, so
+        # the handoff reading is no longer exp_sb's. The retry resolves
+        # exp_sb again at its own reading and exposes it there.
+        from sdk.context import Context
+        test = self
+
+        class NestedRead(Context):
+            calls = 0
+
+            def get_assignment(self, experiment_name, exposed_at=None):
+                if experiment_name != "exp_sb":
+                    return super().get_assignment(experiment_name, exposed_at)
+                self.calls += 1
+                if self.calls == 2:
+                    test.refresh_to(self, switchback(),
+                                    switchback(2, "exp_other"))
+                slot = super().get_assignment(experiment_name, exposed_at)
+                if self.calls == 2:
+                    test.clock.now = ANCHOR + HOUR + 1
+                    self.peek_treatment("exp_other")
+                return slot
+
+        self.clock.now = ANCHOR + HOUR - 1
+        context = self.subclass_context(
+            NestedRead, [unit_twin(1, "exp_sb", unitType="late_id"),
+                         switchback(2, "exp_other")],
+            units={UNIT_TYPE: UID})
+        queue = context.queue_exposure
+
+        def hook(assignment):
+            if not getattr(assignment, "switchback", False):
+                context.set_unit("late_id", "late")
+            return queue(assignment)
+
+        context.queue_exposure = hook
+        self.assertEqual(EXPECTED_2_ARMS[1], context.get_treatment("exp_sb"))
+        self.assertEqual([("exp_sb", EXPECTED_2_ARMS[1], ANCHOR + HOUR + 1)],
+                         [(e[1], e[3], e[4]) for e in
+                          self.published_exposures(context)
+                          if e[1] == "exp_sb"])
+
+    def test_direct_queue_rejects_a_time_with_another_serving_unit(self):
+        # Two linked sources carry the same key. At +5 only the second one
+        # (store_id) has a value; at +7 the first (other_id) has one too, so
+        # the serving unit at +7 is other_id. A slot served under store_id at
+        # +5 cannot be queued at +7, though the key is the same.
+        sources = clusters("other_id", "other_key", UNIT_TYPE, CLUSTER_PATH)
+        self.clock.now = ANCHOR + 5
+        context = self.create_context(
+            [switchback(switchbackClusters=sources)],
+            units={UNIT_TYPE: UID, "other_id": "o1"})
+        slot = context.get_assignment("exp_sb")
+        self.assertEqual(UNIT_TYPE, slot.unit_type)
+        self.clock.now = ANCHOR + 7
+        context.set_attribute("other_key", CLUSTER_KEY)
+        slot.exposedAt = ANCHOR + 7
+        self.assertIsNone(context.queue_exposure(slot))
+        self.assertFalse(slot.exposed.value)
+        slot.exposedAt = ANCHOR + 5
+        context.queue_exposure(slot)
+        self.assertEqual([(UNIT_TYPE, ANCHOR + 5)],
+                         [(e[2], e[4]) for e in
+                          self.published_exposures(context)])
+
+    def test_direct_queue_rejects_a_slot_whose_definition_was_replaced(self):
+        # A refresh removed the switchback, or made it a unit experiment:
+        # a slot resolved before is rejected and not consumed.
+        for replacement in ([], [unit_twin(1, "exp_sb")]):
+            with self.subTest(replacement=len(replacement)):
+                self.client.published.clear()
+                self.clock.now = ANCHOR + 5
+                context = self.create_context([switchback()])
+                slot = context.get_assignment("exp_sb")
+                self.refresh_to(context, *replacement)
+                self.assertIsNone(context.queue_exposure(slot))
+                self.assertFalse(slot.exposed.value)
+                self.assertEqual(0, context.get_pending_count())
+
+
 if __name__ == "__main__":
     unittest.main()

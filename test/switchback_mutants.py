@@ -15,7 +15,7 @@ REPO = pathlib.Path(__file__).resolve().parent.parent
 TESTS = ["test.test_switchback_assigner", "test.test_context_switchback",
          "test.test_context_switchback_cluster",
          "test.test_default_context_event_serializer",
-         "test.test_local_server_integration"]
+         "test.test_local_server_integration", "test.test_system_clock_utc"]
 CONTEXT = "sdk/context.py"
 SERVING = "sdk/internal/switchback_serving.py"
 KEYS = "sdk/internal/switchback_cluster_keys.py"
@@ -801,26 +801,27 @@ MUTANTS = [
      "                source._schedule.period(exposed_at) != source._period:\n",
      "                False:\n"),
     ("queue-reads-timestamp-before-lifecycle-check", CONTEXT,
-     "    def queue_exposure(self, assignment: Assignment):\n"
+     "            return self._queue_switchback_exposure(assignment)\n"
      "        try:\n",
-     "    def queue_exposure(self, assignment: Assignment):\n"
+     "            return self._queue_switchback_exposure(assignment)\n"
      "        self.clock.millis()\n"
      "        try:\n"),
     ("unit-queue-accepts-epoch-zero", CONTEXT,
-     "                    assignment.exposedAt or self.clock.millis())\n",
-     "                    assignment.exposedAt if assignment.exposedAt is not None\n"
-     "                    else self.clock.millis())\n"),
+     "                assignment.exposedAt or self.clock.millis())\n",
+     "                assignment.exposedAt if assignment.exposedAt is not None\n"
+     "                else self.clock.millis())\n"),
     ("switchback-queue-loses-epoch-zero", CONTEXT,
-     "                    assignment, exposed_at if exposed_at is not None\n"
-     "                    else self.clock.millis())\n",
-     "                    assignment, exposed_at or self.clock.millis())\n"),
+     "        exposed_at = assignment.exposedAt\n"
+     "        if exposed_at is None:\n",
+     "        exposed_at = assignment.exposedAt\n"
+     "        if not exposed_at:\n"),
     ("slot-predicate-trusts-any-value", CONTEXT,
      "    if isinstance(slot, _SwitchbackAssignment):\n        return slot\n",
      "    if slot is not None:\n        return slot\n"),
     ("queue-skips-assignment-typed-copies", CONTEXT,
-     "            if (type(assignment) is not Assignment or\n"
-     "                    assignment.switchback_slot is not None) and \\\n",
-     "            if type(assignment) is not Assignment and \\\n"),
+     "        if (type(assignment) is not Assignment or\n"
+     "                assignment.switchback_slot is not None) and \\\n",
+     "        if type(assignment) is not Assignment and \\\n"),
     ("treatment-skips-assignment-typed-copies", CONTEXT,
      "        switchback = (type(assignment) is not Assignment or\n"
      "                      assignment.switchback_slot is not None) and \\\n",
@@ -830,8 +831,28 @@ MUTANTS = [
      "        if type(publish_event) is not PublishEvent:\n"),
     ("walk-skips-assignment-typed-copies", CONTEXT,
      "                if (type(assignment) is not Assignment or\n"
-     "                        assignment.switchback_slot is not None) and \\\n",
-     "                if type(assignment) is not Assignment and \\\n"),
+     "                        assignment.switchback_slot is not None) and \\\n"
+     "                        _switchback_slot(assignment) is not None:\n"
+     "                    handed",
+     "                if type(assignment) is not Assignment and \\\n"
+     "                        _switchback_slot(assignment) is not None:\n"
+     "                    handed"),
+    ("treatment-retry-skips-new-switchback", CONTEXT,
+     "                if experiment_name in self._switchback_names:\n"
+     "                    return self._switchback_treatment(experiment_name,\n"
+     "                                                      exposed_at)\n"
+     "                assignment = self.get_assignment(experiment_name,\n",
+     "                assignment = self.get_assignment(experiment_name,\n"),
+    ("direct-queue-skips-cluster-check", CONTEXT,
+     "                not self._serves_at(source, exposed_at):\n",
+     "                False:\n"),
+    ("switchback-opt-in-ignored", CONTEXT,
+     '            if randomization is not None and randomization == "switchback":',
+     '            if False:'),
+    ("contains-not-registered", "sdk/jsonexpr/json_expr.py",
+     '        "contains": InOperator(),\n', ""),
+    ("clock-float-division", "sdk/time/system_clock_utc.py",
+     "time.time_ns() // 1_000_000", "int(time.time_ns() / 1_000_000)"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

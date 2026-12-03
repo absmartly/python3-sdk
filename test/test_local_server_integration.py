@@ -246,6 +246,87 @@ class LocalServerIntegrationTest(unittest.TestCase):
              for e in body["exposures"]])
         context.close()
 
+    def test_switchback_periods_over_real_get_and_put(self):
+        # A switchback payload received over GET is served per period: the
+        # same store reads arm 0 in period 0 and arm 1 in period 1, and both
+        # are published. A unit experiment would stay on one arm.
+        hour = 3_600_000
+        anchor = 1_767_225_600_000
+        CONTEXT["experiments"] = [{
+            "id": 7, "name": "exp_sb", "iteration": 1, "unitType": "store_id",
+            "seedHi": -5, "seedLo": -7, "split": [0.5, 0.5],
+            "trafficSeedHi": 1, "trafficSeedLo": 2, "trafficSplit": [0, 1],
+            "fullOnVariant": 0, "applications": [{"name": "website"}],
+            "variants": [{"name": "A", "config": None},
+                         {"name": "B", "config": None}],
+            "audienceStrict": False, "audience": None,
+            "randomizationType": "switchback",
+            "switchbackClusters": {"store_id": "store_key"},
+            "switchbackStartAt": anchor, "switchbackPeriodMs": hour,
+        }]
+
+        class Clock:
+            now = anchor
+
+            def millis(self):
+                return self.now
+
+        sdk = ABsmartly.create(endpoint=self.base_url, api_key="test-api-key",
+                               application="website", environment="dev")
+        config = ContextConfig()
+        config.units = {"store_id": "e791e240fcd3df7d238cfc285f475e8152fcc0ec"}
+        config.publish_delay = -1
+        context = sdk.create_context(config)
+        context.wait_until_ready()
+        clock = context.clock = Clock()
+        context.set_attribute("store_key", "store-42")
+        clock.now = anchor + hour - 1
+        first = context.get_treatment("exp_sb")
+        clock.now = anchor + hour
+        second = context.get_treatment("exp_sb")
+        context.publish()
+
+        self.assertEqual((0, 1), (first, second))
+        body = [r for r in RECORDED if r["method"] == "PUT"][0]["body"]
+        self.assertEqual(
+            [(0, anchor + hour - 1), (1, anchor + hour)],
+            [(e["variant"], e["exposedAt"]) for e in body["exposures"]])
+        context.close()
+
+    def test_contains_audience_over_real_get_and_put(self):
+        # A strict audience using `contains`, received over GET, matches:
+        # the unit gets its assigned variant and the exposure records no
+        # audience mismatch.
+        CONTEXT["experiments"] = [{
+            "id": 3, "name": "exp_gold", "iteration": 1,
+            "unitType": "session_id", "seedHi": 100, "seedLo": 200,
+            "split": [0.5, 0.5], "trafficSeedHi": 1, "trafficSeedLo": 2,
+            "trafficSplit": [0, 1], "fullOnVariant": 0,
+            "applications": [{"name": "website"}],
+            "variants": [{"name": "A", "config": None},
+                         {"name": "B", "config": None}],
+            "audienceStrict": True,
+            "audience": json.dumps({"filter": [{"contains": [
+                {"var": "tags"}, {"value": "gold"}]}]}),
+        }]
+        sdk = ABsmartly.create(endpoint=self.base_url, api_key="test-api-key",
+                               application="website", environment="dev")
+        config = ContextConfig()
+        config.units = {"session_id": "e791e240fcd3df7d238cfc285f475e8152fcc0ec"}
+        config.publish_delay = -1
+        context = sdk.create_context(config)
+        context.wait_until_ready()
+        context.set_attribute("tags", ["gold"])
+        self.assertEqual(1, context.get_treatment("exp_gold"))
+        context.publish()
+
+        body = [r for r in RECORDED if r["method"] == "PUT"][0]["body"]
+        self.assertEqual(
+            [(3, 1, True, False)],
+            [(e["id"], e["variant"], e["assigned"], e["audienceMismatch"])
+             for e in body["exposures"]])
+        context.close()
+
 
 if __name__ == "__main__":
     unittest.main()

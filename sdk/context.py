@@ -1593,8 +1593,20 @@ class Context:
                 not (self._expose_at(assignment, None) if switchback
                      else self._expose(assignment)):
             for _ in range(_MAX_EXPOSURE_ATTEMPTS - 1):
+                # A refresh may have made the name a switchback since the
+                # first attempt: the retry then resolves and exposes it at
+                # one reading of its own, as a switchback read does.
+                if experiment_name in self._switchback_names:
+                    return self._switchback_treatment(experiment_name,
+                                                      exposed_at)
                 assignment = self.get_assignment(experiment_name,
                                                  exposed_at=exposed_at)
+                if (type(assignment) is not Assignment or
+                        assignment.switchback_slot is not None) and \
+                        _switchback_slot(assignment) is not None and \
+                        self._read_time_of(assignment) is None:
+                    return self._switchback_treatment(experiment_name,
+                                                      exposed_at)
                 if assignment.exposed.value or \
                         self._expose_at(assignment, None):
                     break
@@ -3223,20 +3235,16 @@ class Context:
         return self._accept_exposure(assignment, assignment.name, exposed_at)
 
     def queue_exposure(self, assignment: Assignment):
+        if (type(assignment) is not Assignment or
+                assignment.switchback_slot is not None) and \
+                _switchback_slot(assignment) is not None:
+            return self._queue_switchback_exposure(assignment)
         try:
             self.event_lock.acquire_write()
             self.check_not_closed()
-            if (type(assignment) is not Assignment or
-                    assignment.switchback_slot is not None) and \
-                    _switchback_slot(assignment) is not None:
-                exposed_at = assignment.exposedAt
-                exposure = self._accept_switchback_exposure(
-                    assignment, exposed_at if exposed_at is not None
-                    else self.clock.millis())
-            else:
-                exposure = self._accept_exposure(
-                    assignment, assignment.name,
-                    assignment.exposedAt or self.clock.millis())
+            exposure = self._accept_exposure(
+                assignment, assignment.name,
+                assignment.exposedAt or self.clock.millis())
         finally:
             self.event_lock.release_write()
 
@@ -3244,6 +3252,41 @@ class Context:
             return exposure
         self.log_event(EventType.EXPOSURE, exposure)
         self.set_timeout()
+
+    def _queue_switchback_exposure(self, assignment):
+        # A direct queue_exposure of a switchback slot (or a copy or wrapper
+        # of one). The Collector re-resolves the cluster from the published
+        # attributes at exposedAt, so a time at which they select another
+        # cluster (or none) is rejected without consuming the slot. Checked
+        # before event_lock: set_unit takes context_lock and then event_lock.
+        self.check_not_closed()
+        exposed_at = assignment.exposedAt
+        if exposed_at is None:
+            exposed_at = self.clock.millis()
+        source = _source(assignment)
+        if not source.retired and not source.switchback_silent and \
+                not self._non_finite(exposed_at) and \
+                not self._serves_at(source, exposed_at):
+            return None
+        return self._queue_exposure_at(assignment, exposed_at)
+
+    def _serves_at(self, slot, exposed_at):
+        # Whether the attributes at exposed_at resolve the cluster the slot
+        # was served under.
+        serving = slot.switchback_serving
+        if serving is None:
+            return True
+        try:
+            self.context_lock.acquire_write()
+            experiment = self.get_experiment(slot.name)
+            if experiment is None or experiment.switchback is None:
+                return False
+            current = self._resolve_switchback_serving(experiment,
+                                                       exposed_at)
+        finally:
+            self.context_lock.release_write()
+        return (current.status, current.unit_type, current.cluster_key) == \
+            (serving.status, serving.unit_type, serving.cluster_key)
 
     def _queue_exposure_at(self, assignment: Assignment, exposed_at):
         try:

@@ -33,7 +33,11 @@ class SystemClockUTCTest(unittest.TestCase):
         clock = SystemClockUTC()
         for nanos, millis in ((1_000_000_000, 1000), (1_001_000_000, 1001),
                               (1_001_999_999, 1001), (1_009_000_000, 1009),
-                              (1_767_225_600_123_456_789, 1_767_225_600_123)):
+                              (1_767_225_600_123_456_789, 1_767_225_600_123),
+                              # A current-era millisecond boundary: float
+                              # division would round the first up.
+                              (1_767_225_600_123_999_999, 1_767_225_600_123),
+                              (1_767_225_600_124_000_000, 1_767_225_600_124)):
             with mock.patch("sdk.time.system_clock_utc.time.time_ns",
                             return_value=nanos):
                 self.assertEqual(millis, clock.millis(), nanos)

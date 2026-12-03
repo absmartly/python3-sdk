@@ -252,7 +252,8 @@ class ClientTest(unittest.TestCase):
 
         client = Client(config, http_client)
         client.serializer = serializer
-        client.publish(event)
+        # publish runs on the client executor: wait for it before asserting.
+        client.publish(event).result(timeout=5)
 
         http_client.put.assert_called_once_with("https://localhost/v1/context",
                                                 {},

@@ -4595,5 +4595,113 @@ class AssignmentCopyVariableHandoffTest(SwitchbackTestCase):
                           self.published_exposures(context)])
 
 
+class Review965b4f3Test(SwitchbackTestCase):
+    def test_a_treatment_retry_after_a_refresh_exposes_at_its_resolution(self):
+        # The first unit attempt is retired by set_unit and a refresh makes
+        # the name a switchback; the retry resolves it at HOUR-1 and exposes
+        # it there, though the next reading is in period 1, whether the
+        # override returns the slot, a copy or a wrapper.
+        import copy
+        from types import SimpleNamespace
+        from sdk.context import Context
+
+        shapes = {"slot": lambda slot: slot, "copy": copy.copy,
+                  "wrapper": lambda slot: SimpleNamespace(**vars(slot))}
+        for name, shape in shapes.items():
+            with self.subTest(shape=name):
+                self.client.published.clear()
+
+                class Override(Context):
+                    def get_assignment(self, experiment_name,
+                                       exposed_at=None):
+                        slot = super().get_assignment(experiment_name,
+                                                      exposed_at)
+                        return shape(slot) if slot.switchback else slot
+
+                context = self.subclass_context(
+                    Override, [unit_twin(1, "exp_sb", unitType="late_id")],
+                    units={UNIT_TYPE: UID})
+                queue = context.queue_exposure
+                calls = []
+
+                def hook(assignment, context=context, queue=queue,
+                         calls=calls):
+                    calls.append(getattr(assignment, "switchback", None))
+                    if len(calls) == 1:
+                        context.set_unit("late_id", "late")
+                        self.refresh_to(context, switchback())
+                        readings = iter([ANCHOR + 1, ANCHOR + HOUR - 1])
+                        self.clock.millis = lambda: next(readings,
+                                                         ANCHOR + HOUR)
+                    return queue(assignment)
+
+                context.queue_exposure = hook
+                try:
+                    self.assertEqual(EXPECTED_2_ARMS[0],
+                                     context.get_treatment("exp_sb"))
+                finally:
+                    self.clock.__dict__.pop("millis", None)
+                self.assert_published(context, exposure(
+                    1, "exp_sb", EXPECTED_2_ARMS[0], ANCHOR + HOUR - 1))
+
+    def test_a_refresh_inside_the_retry_lookup_exposes_at_its_resolution(self):
+        # The first unit attempt is retired by set_unit; the retry's own
+        # get_assignment call refreshes the name into a switchback before
+        # looking it up, so the retry gets a handed-off slot resolved at
+        # HOUR-1 and exposes it there, though the next reading is in period 1.
+        from sdk.context import Context
+        test = self
+
+        class RefreshOnRetry(Context):
+            calls = 0
+
+            def get_assignment(self, experiment_name, exposed_at=None):
+                self.calls += 1
+                if self.calls == 2:
+                    test.refresh_to(self, switchback())
+                    readings = iter([ANCHOR + HOUR - 1])
+                    test.clock.millis = lambda: next(readings,
+                                                     ANCHOR + HOUR)
+                return super().get_assignment(experiment_name, exposed_at)
+
+        context = self.subclass_context(
+            RefreshOnRetry, [unit_twin(1, "exp_sb", unitType="late_id")],
+            units={UNIT_TYPE: UID})
+        queue = context.queue_exposure
+
+        def hook(assignment):
+            if not getattr(assignment, "switchback", False):
+                context.set_unit("late_id", "late")
+            return queue(assignment)
+
+        context.queue_exposure = hook
+        try:
+            self.assertEqual(EXPECTED_2_ARMS[0],
+                             context.get_treatment("exp_sb"))
+        finally:
+            self.clock.__dict__.pop("millis", None)
+        self.assert_published(context, exposure(
+            1, "exp_sb", EXPECTED_2_ARMS[0], ANCHOR + HOUR - 1))
+
+    def test_direct_queue_rejects_a_time_that_cannot_identify_the_cluster(self):
+        # The only cluster attribute is set at +5: an exposure at +1 cannot
+        # be attributed to the cluster the slot was served under.
+        self.clock.now = ANCHOR + 5
+        context = self.create_context([switchback()],
+                                      cluster_attribute=False)
+        context.set_attribute(CLUSTER_PATH, CLUSTER_KEY)
+        self.clock.now = ANCHOR + 10
+        slot = context.get_assignment("exp_sb")
+        slot.exposedAt = ANCHOR + 1
+        self.assertIsNone(context.queue_exposure(slot))
+        self.assertFalse(slot.exposed.value)
+        self.assertEqual(0, context.get_pending_count())
+        slot.exposedAt = ANCHOR + 10
+        context.queue_exposure(slot)
+        self.assertEqual([(EXPECTED_2_ARMS[0], ANCHOR + 10)],
+                         [(e[3], e[4]) for e in
+                          self.published_exposures(context)])
+
+
 if __name__ == "__main__":
     unittest.main()

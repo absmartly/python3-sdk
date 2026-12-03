@@ -1597,6 +1597,13 @@ class Context:
             _switchback_slot(assignment) is not None
         if switchback and self._read_time_of(assignment) is None:
             return self._switchback_treatment(experiment_name, exposed_at)
+        if not switchback and exposed_at is not None and \
+                self._non_finite(exposed_at):
+            # As for a switchback, a non-finite time publishes nothing (its
+            # holdouts included). The variant does not depend on the time,
+            # so it is served; the assignment stays unexposed, and a later
+            # read exposes it at its own time.
+            return assignment.variant
         if (not assignment.exposed.value or assignment.holdouts_pending) and \
                 not (self._expose_at(assignment, None) if switchback
                      else self._expose(assignment)):
@@ -2226,7 +2233,9 @@ class Context:
             assignment.eligible = True
             assignment.data_failed = failed
 
-            if exposed_at:
+            # A non-finite time (inf, -inf, nan) is not a JSON number and
+            # selects no exposure time; the cached assignment never keeps it.
+            if exposed_at and not self._non_finite(exposed_at):
                 assignment.exposedAt = exposed_at
 
             if experiment is not None and experiment.holdouts is not None:

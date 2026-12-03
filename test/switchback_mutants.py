@@ -923,6 +923,17 @@ MUTANTS = [
     ("unrelated-unit-retires-absent-slot", CONTEXT,
      "                            (linked is None or unit_type in linked):\n",
      "                            True:\n"),
+    ("unit-read-queues-non-finite-time", CONTEXT,
+     "        if not switchback and exposed_at is not None and \\\n"
+     "                self._non_finite(exposed_at):\n",
+     "        if False:\n"),
+    ("unit-slot-keeps-non-finite-time", CONTEXT,
+     "            if exposed_at and not self._non_finite(exposed_at):\n",
+     "            if exposed_at:\n"),
+    ("unit-read-drops-finite-time", CONTEXT,
+     "        if not switchback and exposed_at is not None and \\\n"
+     "                self._non_finite(exposed_at):\n",
+     "        if not switchback and exposed_at is not None:\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

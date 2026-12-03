@@ -5140,5 +5140,76 @@ class Review2a819b9Test(SwitchbackTestCase):
                                       self.published_exposures(context)])
 
 
+class NonFiniteUnitExposureTest(SwitchbackTestCase):
+    def test_an_ordinary_read_never_queues_a_non_finite_time(self):
+        # 0.4.0 published "exposedAt": Infinity (or -Infinity, NaN) for an
+        # ordinary experiment. The variant is still served, nothing is
+        # queued, and the next read without a time exposes at the clock.
+        self.clock.now = ANCHOR + 5
+        for value in (math.inf, -math.inf, math.nan):
+            with self.subTest(value=value):
+                self.client.published.clear()
+                context = self.create_context([unit_twin()])
+                expected = context.peek_treatment("exp_unit")
+                self.assertEqual(expected, context.get_treatment(
+                    "exp_unit", exposed_at=value))
+                self.assertEqual(0, context.get_pending_count())
+                self.assertEqual(expected, context.get_treatment("exp_unit"))
+                self.assertEqual([("exp_unit", expected, ANCHOR + 5)],
+                                 [(e[1], e[3], e[4]) for e in
+                                  self.published_exposures(context)])
+
+    def test_a_non_finite_time_queues_no_holdout_exposure(self):
+        self.clock.now = ANCHOR + 5
+        for value in (math.inf, -math.inf, math.nan):
+            with self.subTest(value=value):
+                self.client.published.clear()
+                context = self.create_context(
+                    [unit_twin(holdoutIds=[11])],
+                    holdouts=[sb_holdout([0.0, 1.0])])
+                context.get_treatment("exp_unit", exposed_at=value)
+                self.assertEqual(0, context.get_pending_count())
+
+    def test_a_non_finite_time_through_a_queue_hook_is_never_offered(self):
+        self.clock.now = ANCHOR + 5
+        context = self.create_context([unit_twin()])
+        offered = []
+        context.queue_exposure = offered.append
+        for value in (math.inf, -math.inf, math.nan):
+            context.get_treatment("exp_unit", exposed_at=value)
+        self.assertEqual([], offered)
+
+    def test_a_slot_first_looked_up_at_a_non_finite_time_keeps_none(self):
+        # The first lookup caches the assignment; a non-finite time is not
+        # kept on it, so a later read or a direct queue uses the clock.
+        self.clock.now = ANCHOR + 5
+        for value in (math.inf, -math.inf, math.nan):
+            for later in ("read", "queue"):
+                with self.subTest(value=value, later=later):
+                    self.client.published.clear()
+                    context = self.create_context([unit_twin()])
+                    if later == "read":
+                        variant = context.get_treatment("exp_unit",
+                                                        exposed_at=value)
+                        context.get_treatment("exp_unit")
+                    else:
+                        slot = context.get_assignment("exp_unit",
+                                                      exposed_at=value)
+                        self.assertIsNone(slot.exposedAt)
+                        variant = slot.variant
+                        context.queue_exposure(slot)
+                    self.assertEqual([("exp_unit", variant, ANCHOR + 5)],
+                                     [(e[1], e[3], e[4]) for e in
+                                      self.published_exposures(context)])
+
+    def test_a_finite_time_is_still_used_as_given(self):
+        self.clock.now = ANCHOR + 5
+        context = self.create_context([unit_twin()])
+        variant = context.get_treatment("exp_unit", exposed_at=ANCHOR + 1)
+        self.assertEqual([("exp_unit", variant, ANCHOR + 1)],
+                         [(e[1], e[3], e[4]) for e in
+                          self.published_exposures(context)])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -4568,5 +4568,32 @@ class SwitchbackSlotMarkerTest(SwitchbackTestCase):
                 self.assertEqual([], self.published_exposures(context))
 
 
+class AssignmentCopyVariableHandoffTest(SwitchbackTestCase):
+    def test_an_assignment_copy_handed_off_by_a_variable_read_is_resolved(self):
+        # A refresh made exp_sb a switchback; the override returns an
+        # Assignment copy after the period rolled over. The variable walk
+        # resolves the slot again at its own reading and exposes it there.
+        from sdk.context import Context
+        test = self
+
+        class Copying(Context):
+            def get_assignment(self, experiment_name, exposed_at=None):
+                slot = super().get_assignment(experiment_name, exposed_at)
+                test.clock.now = ANCHOR + HOUR + 1
+                wrapper = Assignment()
+                wrapper.__dict__.update(vars(slot))
+                return wrapper
+
+        self.clock.now = ANCHOR + HOUR - 1
+        context = self.subclass_context(Copying, [unit_twin(1, "exp_sb")])
+        self.refresh_to(context, switchback())
+        context._switchback_names = frozenset()
+        self.assertEqual(EXPECTED_2_ARMS[1],
+                         context.get_variable_value("sb.arm", -1))
+        self.assertEqual([(EXPECTED_2_ARMS[1], ANCHOR + HOUR + 1)],
+                         [(e[3], e[4]) for e in
+                          self.published_exposures(context)])
+
+
 if __name__ == "__main__":
     unittest.main()

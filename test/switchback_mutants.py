@@ -829,6 +829,10 @@ MUTANTS = [
     ("serializer-strips-event-subclass", SERIALIZER,
      "        if not isinstance(publish_event, PublishEvent):\n",
      "        if type(publish_event) is not PublishEvent:\n"),
+    ("walk-skips-assignment-typed-copies", CONTEXT,
+     "                if (type(assignment) is not Assignment or\n"
+     "                        assignment.switchback_slot is not None) and \\\n",
+     "                if type(assignment) is not Assignment and \\\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

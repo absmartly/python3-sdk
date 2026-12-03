@@ -5339,10 +5339,50 @@ class NonFiniteUnitExposureTest(SwitchbackTestCase):
 
 class RedirectedSwitchbackTimingTest(SwitchbackTestCase):
     def test_a_redirected_slot_copy_or_wrapper_keeps_its_lookup_time(self):
-        # The override for the ordinary name exp_unit looks exp_sb up at +7
-        # and returns the slot, a copy or a wrapper: each is exposed once at
-        # +7, whether the read passes a non-finite time or a finite one in
-        # the next period.
+        # The override for the ordinary name exp_unit looks exp_sb up, at +7
+        # or with no time (the clock, +5), and returns the slot, a copy or a
+        # wrapper: each is exposed once at that lookup's time, whether the
+        # read passes a non-finite time or a finite one in the next period.
+        import copy
+        from types import SimpleNamespace
+        from sdk.context import Context
+
+        shapes = {"slot": lambda slot: slot, "copy": copy.copy,
+                  "wrapper": lambda slot: SimpleNamespace(**vars(slot))}
+        for pinned in (ANCHOR + 7, None):
+            for (name, shape), value in ((s, v) for s in shapes.items()
+                                         for v in (math.inf, math.nan,
+                                                   ANCHOR + HOUR + 1)):
+                with self.subTest(pinned=pinned, shape=name, value=value):
+                    class Redirect(Context):
+                        def get_assignment(self, experiment_name,
+                                           exposed_at=None):
+                            if experiment_name == "exp_unit":
+                                if pinned is None:
+                                    return shape(super().get_assignment(
+                                        "exp_sb"))
+                                return shape(super().get_assignment(
+                                    "exp_sb", exposed_at=pinned))
+                            return super().get_assignment(experiment_name,
+                                                          exposed_at)
+
+                    self.client.published.clear()
+                    self.clock.now = ANCHOR + 5
+                    context = self.subclass_context(
+                        Redirect, [switchback(), unit_twin(2, "exp_unit")])
+                    self.assertEqual(EXPECTED_2_ARMS[0],
+                                     context.get_treatment(
+                                         "exp_unit", exposed_at=value))
+                    self.assertEqual(
+                        [("exp_sb", EXPECTED_2_ARMS[0],
+                          ANCHOR + 5 if pinned is None else pinned)],
+                        [(e[1], e[3], e[4]) for e in
+                         self.published_exposures(context)])
+
+    def test_a_lookup_of_another_switchback_never_lends_its_time(self):
+        # The override looks exp_sb up at +7 for its own logic and returns
+        # exp_sb2's slot, copy or wrapper: exp_sb2 is exposed at its own
+        # lookup time (+5), never at +7, and exp_sb not at all.
         import copy
         from types import SimpleNamespace
         from sdk.context import Context
@@ -5350,25 +5390,25 @@ class RedirectedSwitchbackTimingTest(SwitchbackTestCase):
         shapes = {"slot": lambda slot: slot, "copy": copy.copy,
                   "wrapper": lambda slot: SimpleNamespace(**vars(slot))}
         for (name, shape), value in ((s, v) for s in shapes.items()
-                                     for v in (math.inf, math.nan,
-                                               ANCHOR + HOUR + 1)):
+                                     for v in (math.inf, ANCHOR + HOUR + 1)):
             with self.subTest(shape=name, value=value):
                 class Redirect(Context):
                     def get_assignment(self, experiment_name,
                                        exposed_at=None):
                         if experiment_name == "exp_unit":
-                            return shape(super().get_assignment(
-                                "exp_sb", exposed_at=ANCHOR + 7))
+                            super().get_assignment("exp_sb",
+                                                   exposed_at=ANCHOR + 7)
+                            return shape(super().get_assignment("exp_sb2"))
                         return super().get_assignment(experiment_name,
                                                       exposed_at)
 
                 self.client.published.clear()
                 self.clock.now = ANCHOR + 5
                 context = self.subclass_context(
-                    Redirect, [switchback(), unit_twin(2, "exp_unit")])
-                self.assertEqual(EXPECTED_2_ARMS[0], context.get_treatment(
-                    "exp_unit", exposed_at=value))
-                self.assertEqual([("exp_sb", EXPECTED_2_ARMS[0], ANCHOR + 7)],
+                    Redirect, [switchback(), switchback(3, "exp_sb2"),
+                               unit_twin(2, "exp_unit")])
+                variant = context.get_treatment("exp_unit", exposed_at=value)
+                self.assertEqual([("exp_sb2", variant, ANCHOR + 5)],
                                  [(e[1], e[3], e[4]) for e in
                                   self.published_exposures(context)])
 

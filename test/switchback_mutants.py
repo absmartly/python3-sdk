@@ -971,6 +971,17 @@ MUTANTS = [
      "                    return assignment.variant\n",
      "                if self._ordinary_non_finite(assignment, exposed_at):\n"
      "                    return 1 - assignment.variant\n"),
+    ("redirect-records-only-timed-lookups", CONTEXT,
+     "                    if scope is not None:\n"
+     "                        # Keyed by the slot,",
+     "                    if scope is not None and (scope[0] == experiment_name\n"
+     "                                              or exposed_at is not None):\n"
+     "                        # Keyed by the slot,"),
+    ("untimed-redirect-inherits-the-read-time", CONTEXT,
+     "        if scope is not None and scope[0] == experiment_name and \\\n"
+     "                exposed_at is None and now is None:\n",
+     "        if scope is not None and \\\n"
+     "                exposed_at is None and now is None:\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

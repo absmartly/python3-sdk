@@ -939,6 +939,11 @@ MUTANTS = [
      "                self._non_finite(exposed_at):\n",
      "        if exposed_at is not None and \\\n"
      "                self._non_finite(exposed_at):\n"),
+    ("handoff-exposes-ordinary-non-finite-read", CONTEXT,
+     "            if exposed_at is not None and self._non_finite(exposed_at) and \\\n"
+     "                    (type(assignment) is Assignment and\n",
+     "            if False and \\\n"
+     "                    (type(assignment) is Assignment and\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

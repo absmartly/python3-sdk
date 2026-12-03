@@ -1637,6 +1637,14 @@ class Context:
                 self.clock.millis()
             assignment = self._assignment_at(experiment_name, exposed_at, now,
                                              treatment=True)
+            if exposed_at is not None and self._non_finite(exposed_at) and \
+                    (type(assignment) is Assignment and
+                     assignment.switchback_slot is None or
+                     _switchback_slot(assignment) is None):
+                # The handoff resolved an ordinary assignment (a refresh
+                # made the name one): a non-finite read publishes nothing
+                # for it, as an ordinary get_treatment does.
+                return assignment.variant
             resolved_at = self._resolved_time(assignment, now)
             if assignment.exposed.value or \
                     self._expose_at(assignment, resolved_at):

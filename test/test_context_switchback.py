@@ -5045,12 +5045,15 @@ class ReviewE041aedTest(SwitchbackTestCase):
 
 
 class Review2a819b9Test(SwitchbackTestCase):
-    def legacy_forwarding_context(self, add_unit):
+    def legacy_forwarding_context(self, add_unit, replace_definition=False):
         # Legacy path (no cluster map), no store_id, an override to arm 1.
         # The hook sets the override to 0, peeks (replacing the cached
-        # slot, so set_unit cannot retire the original), adds a unit and
-        # forwards the original view unchanged.
+        # slot, so set_unit cannot retire the original), adds a unit,
+        # optionally refreshes exp_sb to a unit definition (so only the
+        # active hook record can let the view through) and forwards the
+        # original view unchanged.
         from sdk.context import Context
+        test = self
 
         class Forwarding(Context):
             def queue_exposure(self, assignment):
@@ -5059,6 +5062,8 @@ class Review2a819b9Test(SwitchbackTestCase):
                     self.set_override("exp_sb", 0)
                     self.peek_treatment("exp_sb")
                     self.set_unit(*add_unit)
+                    if replace_definition:
+                        test.refresh_to(self, unit_twin(1, "exp_sb"))
                 return super().queue_exposure(assignment)
 
         self.clock.now = ANCHOR + 5
@@ -5080,30 +5085,12 @@ class Review2a819b9Test(SwitchbackTestCase):
                                   self.published_exposures(context)])
 
     def test_a_legacy_view_survives_an_unrelated_unit(self):
-        # The hook peeks (displacing the slot), adds an unrelated unit and
-        # refreshes exp_sb to a unit definition, so only the active hook
-        # record can let the forwarded view through: it is kept.
-        from sdk.context import Context
-        test = self
-
-        class Forwarding(Context):
-            def queue_exposure(self, assignment):
-                if getattr(assignment, "switchback", False) and \
-                        self.get_override("exp_sb") == 1:
-                    self.set_override("exp_sb", 0)
-                    self.peek_treatment("exp_sb")
-                    self.set_unit("visitor_id", "v1")
-                    test.refresh_to(self, unit_twin(1, "exp_sb"))
-                return super().queue_exposure(assignment)
-
         for api, args in (("get_treatment", ("exp_sb",)),
                           ("get_variable_value", ("sb.arm", -1))):
             with self.subTest(api=api):
                 self.client.published.clear()
-                self.clock.now = ANCHOR + 5
-                context = self.subclass_context(
-                    Forwarding, [switchback(switchbackClusters=None)],
-                    units={}, overrides={"exp_sb": 1})
+                context = self.legacy_forwarding_context(
+                    ("visitor_id", "v1"), replace_definition=True)
                 self.assertEqual(1, getattr(context, api)(*args))
                 self.assertEqual([("exp_sb", 1, ANCHOR + 5)],
                                  [(e[1], e[3], e[4]) for e in
@@ -5225,6 +5212,30 @@ class NonFiniteUnitExposureTest(SwitchbackTestCase):
                 self.assertEqual([("exp_sb", variant, ANCHOR + 5)],
                                  [(e[1], e[3], e[4]) for e in
                                   self.published_exposures(context)])
+
+    def test_a_non_finite_read_after_a_refresh_to_ordinary_publishes_nothing(self):
+        # exp_sb was a switchback (its epoch keeps the switchback route) and
+        # a refresh made it an ordinary full-on experiment with a holdout. A
+        # non-finite read serves the variant and publishes neither the
+        # experiment nor the holdout; a later valid read publishes both.
+        for value in (math.inf, -math.inf, math.nan):
+            with self.subTest(value=value):
+                self.client.published.clear()
+                self.clock.now = ANCHOR + 5
+                context = self.create_context([switchback()])
+                context.peek_treatment("exp_sb")
+                self.refresh_to(context, unit_twin(
+                    1, "exp_sb", fullOnVariant=1, holdoutIds=[11]),
+                    holdouts=[sb_holdout([0.0, 1.0])])
+                self.assertEqual(1, context.get_treatment("exp_sb",
+                                                          exposed_at=value))
+                self.assertEqual(0, context.get_pending_count())
+                self.clock.now = ANCHOR + 10
+                self.assertEqual(1, context.get_treatment("exp_sb"))
+                self.assertEqual(
+                    [("exp_sb", ANCHOR + 10), ("holdout_a", ANCHOR + 10)],
+                    sorted((e[1], e[4]) for e in
+                           self.published_exposures(context)))
 
     def test_a_finite_time_is_still_used_as_given(self):
         self.clock.now = ANCHOR + 5

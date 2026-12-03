@@ -891,6 +891,12 @@ MUTANTS = [
      "            issued[1] is source and issued[2] == exposed_at and \\\n"
      "            issued[3] == self._units_seq\n",
      "            issued[1] is source and issued[2] == exposed_at\n"),
+    ("restore-forward-to-none", CONTEXT,
+     "                read.forwarded = previous\n            return",
+     "                read.forwarded = None\n            return"),
+    ("forwarding-ignores-the-source", CONTEXT,
+     "            issued[1] is source and issued[2] == exposed_at and \\\n",
+     "            issued[2] == exposed_at and \\\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

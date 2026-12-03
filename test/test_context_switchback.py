@@ -4891,6 +4891,47 @@ class SwitchbackHookScopeTest(SwitchbackTestCase):
                 self.assertFalse(views[0].exposed.value)
                 self.assertEqual([], self.published_exposures(context))
 
+    def test_a_nested_hook_restores_the_outer_forwarding_record(self):
+        # The hook for exp_sb reads exp_sb2 (whose own hook runs nested),
+        # then refreshes exp_sb to a unit definition and forwards its view
+        # unchanged: both exposures are kept.
+        self.clock.now = ANCHOR + 5
+        context = self.create_context([switchback(),
+                                       switchback(2, "exp_sb2")])
+        queue = context.queue_exposure
+
+        def hook(view):
+            if view.name == "exp_sb":
+                context.get_treatment("exp_sb2")
+                self.refresh_to(context, unit_twin(1, "exp_sb"),
+                                switchback(2, "exp_sb2"))
+            return queue(view)
+
+        context.queue_exposure = hook
+        context.get_treatment("exp_sb")
+        self.assertEqual([("exp_sb", ANCHOR + 5), ("exp_sb2", ANCHOR + 5)],
+                         sorted((e[1], e[4]) for e in
+                                self.published_exposures(context)))
+
+    def test_a_view_pointed_at_another_slot_requires_attribution(self):
+        # The hook points its view at another switchback's slot, whose
+        # definition a refresh replaced, and forwards it: rejected.
+        from sdk.context import _switchback_slot
+        self.clock.now = ANCHOR + 5
+        context = self.create_context([switchback(),
+                                       switchback(2, "exp_sb2")])
+        other = _switchback_slot(context.get_assignment("exp_sb2"))
+        queue = context.queue_exposure
+
+        def hook(view):
+            self.refresh_to(context, switchback(), unit_twin(2, "exp_sb2"))
+            view.switchback_slot = other
+            return queue(view)
+
+        context.queue_exposure = hook
+        context.get_treatment("exp_sb")
+        self.assertEqual([], self.published_exposures(context))
+
     def test_a_linked_unit_added_by_the_hook_requires_attribution_again(self):
         self.clock.now = ANCHOR + 5
         context = self.create_context([switchback(switchbackClusters=clusters(

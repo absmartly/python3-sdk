@@ -5080,11 +5080,64 @@ class Review2a819b9Test(SwitchbackTestCase):
                                   self.published_exposures(context)])
 
     def test_a_legacy_view_survives_an_unrelated_unit(self):
-        context = self.legacy_forwarding_context(("visitor_id", "v1"))
-        context.get_treatment("exp_sb")
-        self.assertEqual([("exp_sb", 1, ANCHOR + 5)],
-                         [(e[1], e[3], e[4]) for e in
-                          self.published_exposures(context)])
+        # The hook peeks (displacing the slot), adds an unrelated unit and
+        # refreshes exp_sb to a unit definition, so only the active hook
+        # record can let the forwarded view through: it is kept.
+        from sdk.context import Context
+        test = self
+
+        class Forwarding(Context):
+            def queue_exposure(self, assignment):
+                if getattr(assignment, "switchback", False) and \
+                        self.get_override("exp_sb") == 1:
+                    self.set_override("exp_sb", 0)
+                    self.peek_treatment("exp_sb")
+                    self.set_unit("visitor_id", "v1")
+                    test.refresh_to(self, unit_twin(1, "exp_sb"))
+                return super().queue_exposure(assignment)
+
+        for api, args in (("get_treatment", ("exp_sb",)),
+                          ("get_variable_value", ("sb.arm", -1))):
+            with self.subTest(api=api):
+                self.client.published.clear()
+                self.clock.now = ANCHOR + 5
+                context = self.subclass_context(
+                    Forwarding, [switchback(switchbackClusters=None)],
+                    units={}, overrides={"exp_sb": 1})
+                self.assertEqual(1, getattr(context, api)(*args))
+                self.assertEqual([("exp_sb", 1, ANCHOR + 5)],
+                                 [(e[1], e[3], e[4]) for e in
+                                  self.published_exposures(context)])
+
+    def test_an_unrelated_unit_keeps_a_cached_legacy_exposure(self):
+        # No re-entrant peek: the cached legacy slot, resolved before its
+        # unit was set, is not retired by a unit it does not link, so the
+        # forwarded exposure and the served arm stay 1. Adding the
+        # declared unitType still retires it.
+        from sdk.context import Context
+
+        for unit, expected in ((("visitor_id", "v1"), 1),
+                               ((UNIT_TYPE, UID), 0)):
+            for api, args in (("get_treatment", ("exp_sb",)),
+                              ("get_variable_value", ("sb.arm", -1))):
+                with self.subTest(unit=unit[0], api=api):
+                    class Forwarding(Context):
+                        def queue_exposure(self, assignment, unit=unit):
+                            if getattr(assignment, "switchback", False) \
+                                    and self.get_override("exp_sb") == 1:
+                                self.set_override("exp_sb", 0)
+                                self.set_unit(*unit)
+                            return super().queue_exposure(assignment)
+
+                    self.client.published.clear()
+                    self.clock.now = ANCHOR + 5
+                    context = self.subclass_context(
+                        Forwarding, [switchback(switchbackClusters=None)],
+                        units={}, overrides={"exp_sb": 1})
+                    self.assertEqual(expected, getattr(context, api)(*args))
+                    self.assertEqual([("exp_sb", expected, ANCHOR + 5)],
+                                     [(e[1], e[3], e[4]) for e in
+                                      self.published_exposures(context)])
 
 
 if __name__ == "__main__":

@@ -912,6 +912,17 @@ MUTANTS = [
      "                    experiment.switchback.generation != \\\n"
      "                    slot.switchback_generation:\n",
      "            if experiment is None or experiment.switchback is None:\n"),
+    ("legacy-forwarding-uses-every-unit", CONTEXT,
+     "        linked = slot._linked_types\n"
+     "        if linked is None:\n",
+     "        if slot._schedule is not None and \\\n"
+     "                slot._schedule.sources is None:\n"
+     "            return frozenset(self.units)\n"
+     "        linked = slot._linked_types\n"
+     "        if linked is None:\n"),
+    ("unrelated-unit-retires-absent-slot", CONTEXT,
+     "                            (linked is None or unit_type in linked):\n",
+     "                            True:\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

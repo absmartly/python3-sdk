@@ -740,10 +740,15 @@ class Context:
                 # ones are kept, as re-resolving would expose them twice.
                 for name, assignment in list(self.assignment_cache.items()):
                     serving = assignment.switchback_serving
+                    linked = assignment._linked_types \
+                        if isinstance(assignment, _SwitchbackAssignment) \
+                        else None
                     if serving is not None and \
-                            serving.status == switchback_serving.ABSENT:
+                            serving.status == switchback_serving.ABSENT and \
+                            (linked is None or unit_type in linked):
                         # A switchback resolved before any linked unit was
-                        # set is resolved again now that one may be. A
+                        # set is resolved again now that one is (a unit it
+                        # does not link cannot change its serving). A
                         # non-overridden one never published anything, so
                         # it is dropped even if exposed.
                         if not assignment.overridden or \

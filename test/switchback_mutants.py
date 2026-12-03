@@ -957,6 +957,11 @@ MUTANTS = [
      "            _switchback_slot(assignment) is None\n",
      "        return exposed_at is not None and self._non_finite(exposed_at) and \\\n"
      "            type(assignment) is Assignment\n"),
+    ("non-finite-trusts-any-slot-value", CONTEXT,
+     "        return exposed_at is not None and self._non_finite(exposed_at) and \\\n"
+     "            _switchback_slot(assignment) is None\n",
+     "        return exposed_at is not None and self._non_finite(exposed_at) and \\\n"
+     "            getattr(assignment, \"switchback_slot\", None) is None\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

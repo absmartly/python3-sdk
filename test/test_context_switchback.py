@@ -5232,7 +5232,10 @@ class NonFiniteUnitExposureTest(SwitchbackTestCase):
             return copied
 
         shapes = {"native": None, "subclass": subclass_copy,
-                  "wrapper": lambda a: SimpleNamespace(**vars(a))}
+                  "wrapper": lambda a: SimpleNamespace(**vars(a)),
+                  # A switchback_slot that is not an SDK slot is ordinary.
+                  "foreign-slot": lambda a: SimpleNamespace(
+                      **dict(vars(a), switchback_slot=object()))}
         for (name, shape), value in ((s, v) for s in shapes.items()
                                      for v in (math.inf, -math.inf,
                                                math.nan)):

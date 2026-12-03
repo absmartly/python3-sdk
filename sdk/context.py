@@ -2992,7 +2992,7 @@ class Context:
                 return True
             finally:
                 self.event_lock.release_write()
-        units_seq = self._units_seq
+        linked = self._linked_units(source)
         exposed_at = self._switchback_exposed_at(
             source, resolved_at if resolved_at is not None
             else self.clock.millis())
@@ -3018,7 +3018,7 @@ class Context:
             if read is _NO_SWITCHBACK_READ:
                 read = self._make_switchback_read()
             previous = getattr(read, "forwarded", None)
-            read.forwarded = (view, source, exposed_at, units_seq)
+            read.forwarded = (view, source, exposed_at, linked)
             try:
                 self.queue_exposure(view)
             finally:
@@ -3279,13 +3279,22 @@ class Context:
         issued = getattr(self._switchback_read, "forwarded", None)
         forwarded = issued is not None and issued[0] is assignment and \
             issued[1] is source and issued[2] == exposed_at and \
-            issued[3] == self._units_seq
+            issued[3] == self._linked_units(source)
         if not source.retired and not source.switchback_silent and \
                 not self._non_finite(exposed_at) and \
                 not forwarded and \
                 not self._serves_at(source, exposed_at):
             return None
         return self._queue_exposure_at(assignment, exposed_at)
+
+    def _linked_units(self, slot):
+        # The slot's linked unit types that are set: only these can change
+        # the cluster an exposure is attributed to.
+        schedule = slot._schedule
+        if schedule is None or schedule.sources is None:
+            return None
+        return frozenset(unit_type for unit_type in schedule.sources[0]
+                         if unit_type in self.units)
 
     def _serves_at(self, slot, exposed_at):
         # Whether the attributes at exposed_at resolve the cluster the slot
@@ -3296,7 +3305,11 @@ class Context:
         try:
             self.context_lock.acquire_write()
             experiment = self.get_experiment(slot.name)
-            if experiment is None or experiment.switchback is None:
+            if experiment is None or experiment.switchback is None or \
+                    experiment.switchback.generation != \
+                    slot.switchback_generation:
+                # Removed, now a unit experiment, or a new schedule (a
+                # refresh changed the grid, iteration or cluster map).
                 return False
             current = self._resolve_switchback_serving(experiment,
                                                        exposed_at)

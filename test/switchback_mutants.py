@@ -870,12 +870,10 @@ MUTANTS = [
      "            (serving.status, serving.unit_type, serving.cluster_key)\n",
      "        return current.cluster_key == serving.cluster_key\n"),
     ("direct-queue-accepts-a-replaced-definition", CONTEXT,
-     "            if experiment is None or experiment.switchback is None:\n"
-     "                return False\n"
-     "            current = self._resolve_switchback_serving(experiment,\n",
-     "            if experiment is None or experiment.switchback is None:\n"
-     "                return True\n"
-     "            current = self._resolve_switchback_serving(experiment,\n"),
+     "                # refresh changed the grid, iteration or cluster map).\n"
+     "                return False\n",
+     "                # refresh changed the grid, iteration or cluster map).\n"
+     "                return True\n"),
     ("forwarded-view-rechecked", CONTEXT,
      "                not forwarded and \\\n", ""),
     ("retimed-view-not-rechecked", CONTEXT,
@@ -889,7 +887,7 @@ MUTANTS = [
      "                pass\n"),
     ("forwarding-ignores-new-linked-unit", CONTEXT,
      "            issued[1] is source and issued[2] == exposed_at and \\\n"
-     "            issued[3] == self._units_seq\n",
+     "            issued[3] == self._linked_units(source)\n",
      "            issued[1] is source and issued[2] == exposed_at\n"),
     ("restore-forward-to-none", CONTEXT,
      "                read.forwarded = previous\n            return",
@@ -897,6 +895,18 @@ MUTANTS = [
     ("forwarding-ignores-the-source", CONTEXT,
      "            issued[1] is source and issued[2] == exposed_at and \\\n",
      "            issued[2] == exposed_at and \\\n"),
+    ("forwarding-uses-every-unit", CONTEXT,
+     "            issued[3] == self._linked_units(source)\n",
+     "            issued[3] == frozenset(self.units)\n"),
+    ("linked-units-ignore-the-sources", CONTEXT,
+     "        return frozenset(unit_type for unit_type in schedule.sources[0]\n"
+     "                         if unit_type in self.units)\n",
+     "        return None\n"),
+    ("direct-queue-ignores-the-schedule", CONTEXT,
+     "            if experiment is None or experiment.switchback is None or \\\n"
+     "                    experiment.switchback.generation != \\\n"
+     "                    slot.switchback_generation:\n",
+     "            if experiment is None or experiment.switchback is None:\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

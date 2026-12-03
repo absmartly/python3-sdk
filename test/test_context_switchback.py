@@ -4953,5 +4953,96 @@ class SwitchbackHookScopeTest(SwitchbackTestCase):
         self.assertEqual([], self.published_exposures(context))
 
 
+class ReviewE041aedTest(SwitchbackTestCase):
+    def test_forwarding_survives_an_unrelated_unit_added_by_the_hook(self):
+        # The hook adds a unit no cluster source links, then refreshes
+        # exp_sb to a unit definition and forwards its view unchanged: the
+        # attribution is unchanged, so the exposure is kept.
+        from sdk.context import Context
+        test = self
+
+        class Forwarding(Context):
+            def queue_exposure(self, assignment):
+                if getattr(assignment, "switchback", False):
+                    self.set_unit("visitor_id", "visitor")
+                    test.refresh_to(self, unit_twin(1, "exp_sb"))
+                return super().queue_exposure(assignment)
+
+        for api, args in (("get_treatment", ("exp_sb",)),
+                          ("get_variable_value", ("sb.arm", -1))):
+            with self.subTest(api=api):
+                self.client.published.clear()
+                self.clock.now = ANCHOR + 5
+                context = self.subclass_context(Forwarding, [switchback()])
+                self.assertEqual(EXPECTED_2_ARMS[0],
+                                 getattr(context, api)(*args))
+                self.assertEqual([("exp_sb", EXPECTED_2_ARMS[0],
+                                   ANCHOR + 5)],
+                                 [(e[1], e[3], e[4]) for e in
+                                  self.published_exposures(context)])
+
+    def test_direct_queue_rejects_a_slot_of_a_replaced_schedule(self):
+        # A slot saved in period 1 of a one-hour grid; a refresh to
+        # iteration 2 on a two-hour grid puts the same time in period 0.
+        # The old slot is rejected without being consumed, and the new
+        # read is the only exposure.
+        self.clock.now = ANCHOR + HOUR + 10
+        context = self.create_context([switchback()])
+        old = context.get_assignment("exp_sb")
+        self.assertEqual(EXPECTED_2_ARMS[1], old.variant)
+        self.refresh_to(context, switchback(iteration=2,
+                                            switchbackPeriodMs=2 * HOUR))
+        self.clock.now = ANCHOR + HOUR + 11
+        self.assertIsNone(context.queue_exposure(old))
+        self.assertFalse(old.exposed.value)
+        new = context.get_treatment("exp_sb")
+        self.assertEqual([(new, ANCHOR + HOUR + 11)],
+                         [(e[3], e[4]) for e in
+                          self.published_exposures(context)])
+
+    def test_same_schedule_direct_queue_still_publishes(self):
+        # A refresh that keeps the switchback identity keeps the slot
+        # queueable.
+        self.clock.now = ANCHOR + HOUR + 10
+        context = self.create_context([switchback()])
+        slot = context.get_assignment("exp_sb")
+        self.refresh_to(context, switchback())
+        self.clock.now = ANCHOR + HOUR + 11
+        context.queue_exposure(slot)
+        self.assertEqual([(EXPECTED_2_ARMS[1], ANCHOR + HOUR + 11)],
+                         [(e[3], e[4]) for e in
+                          self.published_exposures(context)])
+
+    def test_a_namespace_snapshot_follows_the_slots_last_lookup(self):
+        # Documented contract: only copy.copy snapshots keep the time of
+        # the lookup they were taken after. A namespace wrapper built from
+        # vars(slot) follows the slot's latest lookup in the override.
+        import copy
+        from types import SimpleNamespace
+        from sdk.context import Context
+
+        for shape, expected in (("copy", ANCHOR + 7),
+                                ("namespace", ANCHOR + 9)):
+            with self.subTest(shape=shape):
+                self.client.published.clear()
+
+                class Snapshot(Context):
+                    def get_assignment(self, name, exposed_at=None):
+                        slot = super().get_assignment(name,
+                                                      exposed_at=ANCHOR + 7)
+                        saved = copy.copy(slot) if shape == "copy" else \
+                            SimpleNamespace(**vars(slot))
+                        super().get_assignment(name, exposed_at=ANCHOR + 9)
+                        return saved
+
+                self.clock.now = ANCHOR
+                context = self.subclass_context(Snapshot, [switchback()])
+                self.clock.now = ANCHOR + 20
+                context.get_treatment("exp_sb")
+                self.assertEqual([("exp_sb", expected)],
+                                 [(e[1], e[4]) for e in
+                                  self.published_exposures(context)])
+
+
 if __name__ == "__main__":
     unittest.main()

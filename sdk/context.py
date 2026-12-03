@@ -235,10 +235,8 @@ class _Switchback:
 
 def _source(assignment):
     # The assignment whose state (retirement) governs this one: the slot a
-    # copy or an SDK hook view was made from, else the assignment itself.
-    origin = getattr(assignment, "_origin", None)
-    if origin is not None:
-        return origin
+    # copy, a wrapper or an SDK hook view was made from (each keeps its
+    # switchback_slot), else the assignment itself.
     slot = getattr(assignment, "switchback_slot", None)
     return slot if slot is not None else assignment
 
@@ -3000,7 +2998,6 @@ class Context:
                 self.event_lock.release_write()
             view = copy.copy(assignment)
             view.exposedAt = exposed_at
-            view._origin = source
             self.queue_exposure(view)
             return assignment.exposed.value or not source.retired
         return self._queue_exposure_at(assignment, exposed_at) is not False

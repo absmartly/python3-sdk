@@ -44,10 +44,9 @@ def analysis_field(name):
 # _override_assignment_at sets read.resolved to the slot it is about to
 # return, as the last step of every override lookup, and every caller reads
 # it right after its own lookup, so the record always names the caller's
-# slot (or a copy); the check is defensive only. Dropping the switchback
-# hook view's _origin is equivalent too: the view is a copy and keeps the
-# slot's switchback_slot, through which _source finds the retirement. The cost they would add is outside these probes; the
-# unit fast paths are pinned by the routing tests. Also not probed: making
+# slot (or a copy); the check is defensive only. The cost they would add
+# is outside these probes; the unit fast paths are pinned by the routing
+# tests. Also not probed: making
 # _assignment_at's fallback read the clock again (get_assignment instead of
 # _get_assignment_at with the walk's reading). Only the shared-key walk
 # reaches it, after a refresh changed the definition mid-walk, and that

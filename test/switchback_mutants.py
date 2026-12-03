@@ -934,6 +934,11 @@ MUTANTS = [
      "        if not switchback and exposed_at is not None and \\\n"
      "                self._non_finite(exposed_at):\n",
      "        if not switchback and exposed_at is not None:\n"),
+    ("unit-non-finite-check-ignores-switchbacks", CONTEXT,
+     "        if not switchback and exposed_at is not None and \\\n"
+     "                self._non_finite(exposed_at):\n",
+     "        if exposed_at is not None and \\\n"
+     "                self._non_finite(exposed_at):\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

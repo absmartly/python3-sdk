@@ -5202,6 +5202,30 @@ class NonFiniteUnitExposureTest(SwitchbackTestCase):
                                      [(e[1], e[3], e[4]) for e in
                                       self.published_exposures(context)])
 
+    def test_a_switchback_handed_back_for_an_ordinary_name_is_exposed(self):
+        # A released-signature override returns the switchback slot of
+        # exp_sb for the ordinary name exp_unit. A non-finite time on the
+        # read leaves the switchback's own timing in charge: it is exposed
+        # at the slot's own reading, not suppressed as an ordinary read is.
+        from sdk.context import Context
+
+        class Redirect(Context):
+            def get_assignment(self, experiment_name, exposed_at=None):
+                if experiment_name == "exp_unit":
+                    return super().get_assignment("exp_sb")
+                return super().get_assignment(experiment_name, exposed_at)
+
+        for value in (math.inf, math.nan):
+            with self.subTest(value=value):
+                self.client.published.clear()
+                self.clock.now = ANCHOR + 5
+                context = self.subclass_context(
+                    Redirect, [switchback(), unit_twin(2, "exp_unit")])
+                variant = context.get_treatment("exp_unit", exposed_at=value)
+                self.assertEqual([("exp_sb", variant, ANCHOR + 5)],
+                                 [(e[1], e[3], e[4]) for e in
+                                  self.published_exposures(context)])
+
     def test_a_finite_time_is_still_used_as_given(self):
         self.clock.now = ANCHOR + 5
         context = self.create_context([unit_twin()])

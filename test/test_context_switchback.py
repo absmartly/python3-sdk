@@ -5855,6 +5855,47 @@ class Review9f5cf96Test(SwitchbackTestCase):
                                  [(e[1], e[3], e[4]) for e in
                                   self.published_exposures(context)])
 
+    def test_a_variable_retry_keeps_the_walks_reading(self):
+        # set_unit retires the winning switchback while it is exposed and the
+        # clock crosses into period 1: the walk is retried at its own
+        # reading, so the exposure stays in period 0.
+        for hooked in (False, True):
+            with self.subTest(hooked=hooked):
+                self.client.published.clear()
+                self.clock.now = ANCHOR + 5
+                context = self.create_context([switchback()], units={},
+                                              overrides={"exp_sb": 1})
+                retired = []
+
+                def retire(context=context, retired=retired):
+                    if not retired:
+                        retired.append(1)
+                        context.set_unit(UNIT_TYPE, UID)
+                        self.clock.now = ANCHOR + HOUR + 5
+                        return True
+                    return False
+
+                if hooked:
+                    queue = context.queue_exposure
+
+                    def hook(assignment, queue=queue, retire=retire):
+                        return False if retire() else queue(assignment)
+
+                    context.queue_exposure = hook
+                else:
+                    expose = context._expose_switchback
+
+                    def expose_at(assignment, at, expose=expose,
+                                  retire=retire):
+                        retire()
+                        return expose(assignment, at)
+
+                    context._expose_switchback = expose_at
+                self.assertEqual(1, context.get_variable_value("sb.arm", -1))
+                self.assertEqual([("exp_sb", 1, ANCHOR + 5)],
+                                 [(e[1], e[3], e[4]) for e in
+                                  self.published_exposures(context)])
+
     @staticmethod
     def retire_first_exposure(context):
         queue = context.queue_exposure

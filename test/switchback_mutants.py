@@ -1078,6 +1078,13 @@ MUTANTS = [
      "                return self._switchback_treatment(experiment_name,\n"
      "                                                  exposed_at)\n"
      "        if not switchback"),
+    ("retired-winner-retry-reads-the-clock", CONTEXT,
+     "                # set_unit retired the winner in between: walk it again.\n"
+     "                return self._variable_value(key, default_value, expose,\n"
+     "                                            attempt + 1, offered, now)\n",
+     "                # set_unit retired the winner in between: walk it again.\n"
+     "                return self._variable_value(key, default_value, expose,\n"
+     "                                            attempt + 1, offered, None)\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

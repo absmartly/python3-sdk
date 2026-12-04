@@ -5947,7 +5947,6 @@ class ReviewE4e82faTest(SwitchbackTestCase):
         self.assertEqual([0] * len(depths), depths)
 
 
-
 class Review4636365Test(SwitchbackTestCase):
     ARMS = [{"name": "A", "config": None}, {"name": "B", "config": None}]
 
@@ -5961,15 +5960,26 @@ class Review4636365Test(SwitchbackTestCase):
         # The override returns the strict exp_strict (a mismatch, so it does
         # not win the key) looked up at an explicit +HOUR+7, as the slot or
         # a copy: its time governs it alone, so exp_sb3 still wins in the
-        # walk's own period 0.
+        # walk's own period 0. In the "nested" shape the lookup is made in a
+        # nested peek of alias and stashed there: its explicitness is merged
+        # up with its time.
         import copy
 
-        for shape in ("slot", "copy"):
+        for shape in ("slot", "copy", "nested"):
             for api in ("get_variable_value", "peek_variable_value"):
                 with self.subTest(shape=shape, api=api):
+                    stash = []
+
                     class Explicit(Context):
                         def get_assignment(self, name, exposed_at=None):
+                            if name == "alias":
+                                stash.append(super().get_assignment(
+                                    "exp_strict",
+                                    exposed_at=ANCHOR + HOUR + 7))
                             if name == "exp_unit":
+                                if shape == "nested":
+                                    self.peek_treatment("alias")
+                                    return stash[-1]
                                 slot = super().get_assignment(
                                     "exp_strict",
                                     exposed_at=ANCHOR + HOUR + 7)

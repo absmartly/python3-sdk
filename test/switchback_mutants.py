@@ -1036,6 +1036,13 @@ MUTANTS = [
     ("copy-lookup-made-explicit", CONTEXT,
      "        return copied[1], copied[2]\n",
      "        return copied[1], True\n"),
+    ("nested-lookup-overrides-own-explicitness", CONTEXT,
+     "            if slot not in parent[2]:\n"
+     "                parent[2][slot] = at\n"
+     "                parent[3][slot] = scope[3][slot]\n",
+     "            if slot not in parent[2]:\n"
+     "                parent[2][slot] = at\n"
+     "            parent[3][slot] = scope[3][slot]\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

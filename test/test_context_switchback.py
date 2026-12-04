@@ -5741,6 +5741,100 @@ class Review9f5cf96Test(SwitchbackTestCase):
                                  [(e[1], e[3], e[4]) for e in
                                   self.published_exposures(context)])
 
+    def test_the_retry_keeps_an_explicit_exposed_at(self):
+        class Recording(Context):
+            def get_assignment(self, name, exposed_at=None):
+                self.calls.append((name, exposed_at))
+                return super().get_assignment(name, exposed_at)
+
+        self.clock.now = ANCHOR + 5
+        context = self.subclass_context(
+            Recording, [switchback(), unit_twin(3, "outer")],
+            units={}, overrides={"outer": 1})
+        context.calls = []
+        self.retire_first_exposure(context)
+        self.assertEqual(1, context.get_treatment("outer",
+                                                  exposed_at=ANCHOR + 3))
+        self.assertEqual([("outer", ANCHOR + 3)] * 2, context.calls)
+
+    def test_the_unscoped_retry_keeps_the_keyword_convention(self):
+        # With no switchback ever, the retry is 0.4.0's own: a keyword-only
+        # override is still called with exposed_at= on it.
+        class KeywordOnly(Context):
+            def get_assignment(self, name, *, exposed_at):
+                self.calls.append((name, exposed_at))
+                return super().get_assignment(name, exposed_at)
+
+        self.clock.now = ANCHOR + 5
+        context = self.subclass_context(
+            KeywordOnly, [unit_twin(3, "outer")],
+            units={}, overrides={"outer": 1})
+        context.calls = []
+        self.retire_first_exposure(context)
+        self.assertEqual(1, context.get_treatment("outer"))
+        self.assertEqual([("outer", None)] * 2, context.calls)
+
+    def test_a_walk_calls_a_name_only_override_on_a_unit_candidate(self):
+        # 0.4.0's walk called get_assignment(name); the scoped walk keeps
+        # that for a unit experiment it visits before the switchback.
+        class NameOnly(Context):
+            def get_assignment(self, name):
+                self.calls.append(name)
+                return super().get_assignment(name)
+
+        for api in ("peek_variable_value", "get_variable_value"):
+            with self.subTest(api=api):
+                self.clock.now = ANCHOR + 5
+                context = self.subclass_context(
+                    NameOnly, [unit_twin(1, "exp_unit"), switchback(2)])
+                context.calls = []
+                getattr(context, api)("sb.arm", -1)
+                self.assertEqual(["exp_unit"], context.calls)
+
+    def test_a_copy_of_a_slot_from_a_closed_scope_is_served(self):
+        # An earlier override read looked exp_sb up in its own scope, now
+        # closed; a later read copies that slot after looking up only
+        # exp_sb2. Its scope has no lookup of exp_sb, so the copy records
+        # nothing and is served as the slot.
+        import copy
+
+        stash = []
+
+        class Stale(Context):
+            def get_assignment(self, name, exposed_at=None):
+                if name == "early":
+                    stash.append(super().get_assignment("exp_sb"))
+                    return stash[-1]
+                if name == "outer":
+                    super().get_assignment("exp_sb2")
+                    return copy.copy(stash[0])
+                return super().get_assignment(name, exposed_at)
+
+        for api in ("peek_treatment", "get_treatment"):
+            with self.subTest(api=api):
+                stash.clear()
+                self.clock.now = ANCHOR + 5
+                context = self.subclass_context(
+                    Stale, [switchback(), switchback(2, "exp_sb2"),
+                            unit_twin(3, "outer"), unit_twin(4, "early")])
+                context.peek_treatment("early")
+                self.assertEqual(EXPECTED_2_ARMS[0],
+                                 getattr(context, api)("outer"))
+
+    @staticmethod
+    def retire_first_exposure(context):
+        queue = context.queue_exposure
+        retired = []
+
+        def hook(assignment):
+            if not retired:
+                retired.append(1)
+                context.set_unit(UNIT_TYPE, UID)
+                return False
+            return queue(assignment)
+
+        context.queue_exposure = hook
+
     def test_scoping_outlives_the_last_switchback(self):
         # A refresh removed every switchback. An override still reads in its
         # own scope, so a slot it saved in period 0 (looked up outside this
@@ -6085,6 +6179,61 @@ class Review4636365Test(SwitchbackTestCase):
                 times = iter([ANCHOR + 5])
 
                 def millis():
+                    value = next(times, ANCHOR + HOUR + 7)
+                    readings.append(value)
+                    return value
+
+                self.clock.millis = millis
+                try:
+                    value = getattr(context, api)("sb.arm", -1)
+                finally:
+                    del self.clock.millis
+                self.assertEqual(EXPECTED_2_ARMS[0], value)
+                self.assertEqual([ANCHOR + 5], readings)
+                expected = [] if api.startswith("peek") else \
+                    [("exp_sb3", EXPECTED_2_ARMS[0], ANCHOR + 5)]
+                self.assertEqual(expected,
+                                 [(e[1], e[3], e[4]) for e in
+                                  self.published_exposures(context)])
+
+    def test_an_instance_override_reads_the_walk_in_its_own_scope(self):
+        # The same shapes through a get_assignment assigned on the context
+        # instance: the walk scopes it as it scopes a subclass override.
+        import copy
+
+        for shape, api in ((s, a) for s in ("copy", "nested", "own-first")
+                           for a in ("get_variable_value",
+                                     "peek_variable_value")):
+            with self.subTest(shape=shape, api=api):
+                self.client.published.clear()
+                self.clock.now = ANCHOR + 5
+                context = self.strict_context(Context)
+                original = context.get_assignment
+                stash = []
+
+                def get_assignment(name, exposed_at=None, shape=shape,
+                                   context=context, original=original,
+                                   stash=stash):
+                    if name == "alias":
+                        stash.append(original(
+                            "exp_strict", exposed_at=ANCHOR + 7
+                            if shape == "own-first" else None))
+                    if name == "exp_unit":
+                        if shape == "own-first":
+                            slot = original("exp_strict")
+                            context.peek_treatment("alias")
+                            return slot
+                        if shape == "nested":
+                            context.peek_treatment("alias")
+                            return stash[-1]
+                        return copy.copy(original("exp_strict"))
+                    return original(name, exposed_at)
+
+                context.get_assignment = get_assignment
+                readings = []
+                times = iter([ANCHOR + 5])
+
+                def millis(times=times, readings=readings):
                     value = next(times, ANCHOR + HOUR + 7)
                     readings.append(value)
                     return value

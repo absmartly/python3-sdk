@@ -1046,6 +1046,29 @@ MUTANTS = [
     ("retry-drops-the-keyword-convention", CONTEXT,
      "experiment_name, exposed_at, None, treatment=True)\n",
      "experiment_name, exposed_at, None, treatment=False)\n"),
+    ("walk-ignores-an-instance-override", CONTEXT,
+     "                    \"get_assignment\" in self.__dict__ and self._scoped_override())\n"
+     "                if scoped:\n"
+     "                    assignment, scoped_at, scoped_explicit = \\\n",
+     "                    False)\n"
+     "                if scoped:\n"
+     "                    assignment, scoped_at, scoped_explicit = \\\n"),
+    ("walk-calls-a-unit-candidate-with-the-keyword", CONTEXT,
+     "                        self._scoped_lookup(name, None, None)\n",
+     "                        self._scoped_lookup(name, None, None, treatment=True)\n"),
+    ("unscoped-retry-passes-exposed-at-positionally", CONTEXT,
+     "                    assignment = self.get_assignment(experiment_name,\n"
+     "                                                     exposed_at=exposed_at)\n"
+     "                resolved_at = None\n",
+     "                    assignment = self.get_assignment(experiment_name,\n"
+     "                                                     exposed_at)\n"
+     "                resolved_at = None\n"),
+    ("scoped-retry-drops-explicit-exposed-at", CONTEXT,
+     "experiment_name, exposed_at, None, treatment=True)\n",
+     "experiment_name, None, None, treatment=True)\n"),
+    ("copy-snapshots-a-slot-outside-the-scope", CONTEXT,
+     "            if lookups is not None and self in lookups:\n",
+     "            if lookups is not None:\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

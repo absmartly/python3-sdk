@@ -88,3 +88,99 @@ class ContextDataDeserializerTest(unittest.TestCase):
         serializer = DefaultContextEventSerializer()
         result = serializer.serialize(event)
         self.assertTrue("pAE3a1i5Drs5mKRNq56adA" in str(result, "utf-8"))
+
+
+class NullValueSerializationTest(unittest.TestCase):
+    """Nulls: the event's own null fields are left out, as the Java SDK's
+    @JsonInclude(NON_NULL) does; caller data keeps its nulls."""
+
+    def serialize(self, event):
+        import json
+        return json.loads(bytes(
+            DefaultContextEventSerializer().serialize(event)).decode("utf-8"))
+
+    def test_nulls_inside_goal_properties_and_attribute_values_are_kept(self):
+        event = PublishEvent()
+        event.publishedAt = 1
+        goal = GoalAchievement()
+        goal.name = "purchase"
+        goal.achievedAt = 2
+        goal.properties = {"amount": None, "order": {"coupon": None},
+                           "items": [None, 1]}
+        event.goals = [goal]
+        attribute = Attribute()
+        attribute.name = "profile"
+        attribute.value = {"city": None, "tags": [None]}
+        attribute.setAt = 3
+        event.attributes = [attribute]
+        body = self.serialize(event)
+        self.assertEqual({"amount": None, "order": {"coupon": None},
+                          "items": [None, 1]}, body["goals"][0]["properties"])
+        self.assertEqual({"city": None, "tags": [None]},
+                         body["attributes"][0]["value"])
+
+    def test_an_event_subclass_keeps_caller_nulls(self):
+        class CustomEvent(PublishEvent):
+            pass
+
+        event = CustomEvent()
+        event.publishedAt = 1
+        goal = GoalAchievement()
+        goal.name = "purchase"
+        goal.achievedAt = 2
+        goal.properties = {"amount": None}
+        event.goals = [goal]
+        self.assertEqual({"amount": None},
+                         self.serialize(event)["goals"][0]["properties"])
+
+    def test_null_fields_of_the_event_and_its_entries_are_left_out(self):
+        event = PublishEvent()
+        event.publishedAt = 1
+        event.units = None
+        event.exposures = None
+        goal = GoalAchievement()
+        goal.name = "purchase"
+        goal.achievedAt = 2
+        goal.properties = None
+        event.goals = [goal]
+        attribute = Attribute()
+        attribute.name = "cleared"
+        attribute.value = None
+        attribute.setAt = 3
+        event.attributes = [attribute]
+        unit = Unit()
+        unit.type = "session_id"
+        unit.uid = None
+        event.units = [unit]
+        body = self.serialize(event)
+        self.assertNotIn("exposures", body)
+        self.assertEqual({"name": "purchase", "achievedAt": 2},
+                         body["goals"][0])
+        self.assertEqual({"name": "cleared", "setAt": 3},
+                         body["attributes"][0])
+        self.assertEqual({"type": "session_id"}, body["units"][0])
+
+    def test_caller_data_bytes_keep_their_order_and_ascii_escapes(self):
+        # Exactly the bytes 0.4.0 sent: caller key order, \\u escapes.
+        event = PublishEvent()
+        event.publishedAt = 1
+        goal = GoalAchievement()
+        goal.name = "g"
+        goal.achievedAt = 2
+        goal.properties = {"z": 1, "a": "é😀"}
+        event.goals = [goal]
+        self.assertEqual(
+            b'{"goals": [{"achievedAt": 2, "name": "g", "properties": '
+            b'{"z": 1, "a": "\\u00e9\\ud83d\\ude00"}}], "hashed": false, '
+            b'"historic": false, "publishedAt": 1}',
+            bytes(DefaultContextEventSerializer().serialize(event)))
+
+    def test_non_event_input_serializes_as_before(self):
+        serializer = DefaultContextEventSerializer()
+        self.assertEqual(b"null", bytes(serializer.serialize(None)))
+        self.assertEqual(b'"x"', bytes(serializer.serialize("x")))
+        self.assertEqual(b"[1, null]", bytes(serializer.serialize([1, None])))
+        self.assertEqual(b'{"nested": {}}', bytes(serializer.serialize(
+            {"nested": {"value": None}})))
+        self.assertEqual(b'[{}]', bytes(serializer.serialize([
+            {"value": None}])))

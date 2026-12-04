@@ -311,6 +311,30 @@ Unless an override or a matching assignment rule chose its variant, the held-out
 
 An override (`set_override`) or a matching assignment rule still decides the variant of a held-out unit, and the holdout exposures are still published. Custom assignments, audiences, full-on variants and traffic do not apply to a held-out unit.
 
+### Switchback Experiments
+
+A switchback experiment randomizes clusters over time: for each period on a fixed time grid, the SDK draws one variant per cluster (for example per store or city), which every unit in that cluster gets unless a higher-priority decision applies (an override, an assignment rule, a strict audience, full-on, traffic or a custom assignment). A cluster can draw the same variant in consecutive periods. Switchbacks are configured in the ABsmartly web console, and the SDK serves them automatically. Your code calls `get_treatment`, `get_variable_value` and their `peek_` variants as usual. The SDK follows the rules of the Java SDK ([`SWITCHBACK.md`](https://github.com/absmartly/java-sdk/blob/main/SWITCHBACK.md)) and the ABsmartly Collector.
+
+The cluster comes from your context's units and attributes. The experiment links one or more unit types to an attribute path, in a fixed order. The first unit (in that order) whose attribute has a value is the serving unit, and the value is the cluster key:
+
+```python
+context.set_unit("store_id", "store-42")
+context.set_attribute("store", {"city": "Lisbon"})  # path "store/city"
+
+treatment = context.get_treatment("exp_switchback")  # Lisbon's variant in this period
+```
+
+- Only a non-empty string or a whole-number `int` gives a cluster key (an `int` is keyed as its decimal text, so `42` and `"42"` are the same cluster). Floats (including `3.0`), booleans, `None`, `""`, dicts and lists give no value. Paths separate keys with `/` (`store/city`, `items/0/city`); a quoted segment (`'a/b'`) is a literal key.
+- Without an explicit override (`set_override`, which always serves and is exposed): no value, or two linked units with different values, or a value outside the experiment's allowed cluster values gives the unit the control variant (0) and publishes no exposure. An allowed value given as a JSON integer matches its decimal text, as in Java (`[17]` admits `"17"` and `17`). The SDK never falls back to assigning the unit itself.
+- No unit of a linked type and no override: the experiment does not apply (control, nothing published).
+- Before the schedule starts, or with a schedule the SDK cannot serve, the unit gets the control variant and nothing is published. Overrides, assignment rules, strict audiences and full-on variants still apply.
+- The cluster is read once per period: a `set_attribute` later in the same period does not move the unit to another cluster. The next period reads it again.
+- An exposing read (`get_treatment`, or a variable read the switchback wins) publishes at most one exposure per period slot, stamped with the time that chose the period; a peek and a silent control publish none. A change that replaces the slot within the period (for example a refresh that makes the experiment full-on) is exposed again, as for a unit experiment. The exposure looks the same as a unit experiment's, under the serving unit's type. Attributes are still published with their timestamps, because the Collector re-resolves the cluster from them. Do not change the cluster key after the cluster is first read in a period (including by a peek) and before exposure in that period. This sequence is unsupported; the SDK may keep the timestamp of the earlier cluster read.
+- If an integration calls `queue_exposure` directly on a switchback assignment, the exposure time (`exposedAt`, or the context clock if unset) must belong to that assignment’s period, the experiment must still have the same schedule (a refresh to a new iteration, grid or cluster map invalidates older assignments), and the attributes set by then must resolve the same cluster (and serving unit) the assignment was served under. A timestamp that does not, or a non-finite one, is rejected without marking the assignment exposed.
+- A `get_assignment` override may return the SDK's switchback assignment, a `copy.copy` of it, or a wrapper. The period and exposure time are those of the override's own lookup of that assignment: a `copy.copy` keeps the lookup it was copied after, while the assignment itself and any other wrapper follow the override's latest lookup of the same slot.
+- Holdouts never apply to a switchback experiment.
+- A switchback is a shared-variable-key candidate like any experiment (see [Shared Variable Keys](#shared-variable-keys)): a variable read exposes only the experiment that wins the key, as in the Java SDK, so a switchback that loses the key records no exposure.
+
 ## Advanced
 
 ### Context Attributes

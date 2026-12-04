@@ -2,6 +2,7 @@ import copy
 import logging
 import math
 import threading
+import types
 import warnings
 from collections.abc import Mapping
 from concurrent.futures import CancelledError, Future, InvalidStateError
@@ -18,6 +19,7 @@ from sdk.internal.lock.atomic_bool import AtomicBool
 from sdk.internal.lock.atomic_int import AtomicInt
 from sdk.internal.lock.concurrency import Concurrency
 from sdk.internal.lock.read_write_lock import ReadWriteLock
+from sdk.internal import switchback_assigner, switchback_serving
 from sdk.internal.variant_assigner import VariantAssigner
 from sdk.json.attribute import Attribute
 from sdk.json.context_data import ContextData
@@ -38,8 +40,37 @@ logger = logging.getLogger(__name__)
 # retiring the assignment they resolved, as in the Java SDK.
 _MAX_EXPOSURE_ATTEMPTS = 3
 
+# Switchback handoffs a read repeats under one unchanged payload before it
+# gives up (a routing bug): it then serves control instead of spinning.
+_MAX_STALLED_HANDOFFS = 3
+
+# The Collector's switchback anchor bounds (Registry): an anchor must be hour
+# aligned and in [0, 10000-01-01T00:00:00Z).
+_SWITCHBACK_ANCHOR_ALIGNMENT_MS = 3_600_000
+_SWITCHBACK_MAX_ANCHOR_MS = 253_402_300_800_000
+# Period slots kept per switchback experiment (plus its bare-name slot).
+_SWITCHBACK_RETAINED_PERIODS = 2
+# The characters Java's String.trim() removes, which the Collector applies to
+# attribute names.
+_JAVA_TRIM = "".join(chr(c) for c in range(0x21))
+
 
 class Assignment:
+    # Switchbacks (see Context._get_switchback_assignment): the epoch the
+    # slot was resolved in, its serving resolution (read once per slot), the
+    # custom assignment it saw, and whether it records no exposure. Class
+    # defaults, set per instance only on switchback slots, so unit
+    # assignments stay as small as before.
+    switchback: bool = False
+    switchback_generation: Optional[int] = None
+    switchback_serving = None
+    switchback_custom: Optional[int] = None
+    switchback_silent: bool = False
+    # The switchback slot itself; a shallow copy (a get_assignment override
+    # may return one) keeps pointing at it, so the copy is matched to its
+    # slot and sees the slot's retirement.
+    switchback_slot = None
+
     def __init__(self):
         self.id: Optional[int] = 0
         self.iteration: Optional[int] = 0
@@ -89,12 +120,42 @@ class Assignment:
         self.holdouts_exposed: bool = False
 
 
+class _SwitchbackAssignment(Assignment):
+    # The context shares this threading.local across its slots and threads.
+    # Only the scope token and time are retained on a copy.
+    _lookup_read = None
+    _copied_lookup = None
+    _schedule = None
+    _period = None
+    # The unit types whose presence decides the slot's serving: the
+    # cluster map's sources, or the declared unitType on the legacy path.
+    _linked_types = None
+
+    def __copy__(self):
+        clone = object.__new__(type(self))
+        clone.__dict__.update(self.__dict__)
+        # Only original switchback slots consult the active scope. A copy of
+        # a copy keeps its snapshot, including when a later lookup of the
+        # same slot has changed the scope's reading.
+        if self.switchback_slot is self:
+            scopes = self._lookup_read.scopes \
+                if self._lookup_read is not None else None
+            scope = scopes[-1] if scopes else None
+            lookups = scope[2] if scope is not None else None
+            if lookups is not None and self in lookups:
+                clone._copied_lookup = (scope, lookups[self],
+                                        scope[3][self])
+        return clone
+
+
 class ExperimentVariables:
     data: Optional[Experiment]
     variables: Optional[list[dict]]
     # The holdouts covering the experiment, sorted by id; None when it has
     # none (or none of its holdoutIds names a usable holdout).
     holdouts: Optional[list] = None
+    # The parsed switchback definition; None for a unit experiment.
+    switchback: Optional["_Switchback"] = None
 
 
 class _Holdout:
@@ -107,6 +168,228 @@ class _Holdout:
         self.seed_hi = seed_hi
         self.seed_lo = seed_lo
         self.split = split
+
+
+class _Switchback:
+    """An installed switchback experiment's serving definition.
+
+    `sources` is the cluster map split in declared order, or None when it is
+    missing, empty or unreadable (the Collector's legacy path). `identity` is
+    every input to the period grid and the cluster key (see
+    _switchback_identity); `generation` changes whenever it does.
+    """
+    __slots__ = ("sources", "allowed", "start_at", "period_ms", "servable",
+                 "seed", "identity", "generation")
+
+    def __init__(self, experiment):
+        self.sources = switchback_serving.sources(
+            getattr(experiment, "switchbackClusters", None))
+        self.allowed = switchback_serving.allow_list(
+            getattr(experiment, "switchbackClusterValues", None))
+        self.start_at = _int_id(getattr(experiment, "switchbackStartAt", None))
+        self.period_ms = _int_id(
+            getattr(experiment, "switchbackPeriodMs", None))
+        split = getattr(experiment, "split", None)
+        # Whether the Collector's Registry can serve the schedule: an anchor
+        # that is set, hour aligned and in range (used as served, never
+        # rounded), a period > 0 and at least two arms. An unservable
+        # schedule only replaces the draw: rules and full-on still apply.
+        self.servable = self.start_at is not None and \
+            0 <= self.start_at < _SWITCHBACK_MAX_ANCHOR_MS and \
+            self.start_at % _SWITCHBACK_ANCHOR_ALIGNMENT_MS == 0 and \
+            self.period_ms is not None and self.period_ms > 0 and \
+            isinstance(split, (list, tuple)) and len(split) >= 2
+        seed_hi = _int_id(getattr(experiment, "seedHi", 0)) or 0
+        seed_lo = _int_id(getattr(experiment, "seedLo", 0)) or 0
+        # Java's ((long) seedHi << 32) | (seedLo & 0xffffffffL).
+        self.seed = (seed_hi << 32) | (seed_lo & 0xffffffff)
+        self.identity = _switchback_identity(experiment, self.sources)
+        self.generation = 0
+
+    @classmethod
+    def installed(cls, experiment):
+        # A switchback whose fields cannot be read is served as an
+        # unservable one (the legacy ineligible control) instead of failing
+        # the whole context.
+        try:
+            return cls(experiment)
+        except Exception as e:
+            logger.warning("Switchback experiment '%s' is unreadable: %s",
+                           getattr(experiment, "name", None),
+                           type(e).__name__)
+            switchback = cls.__new__(cls)
+            switchback.sources = None
+            switchback.allowed = None
+            switchback.start_at = None
+            switchback.period_ms = None
+            switchback.servable = False
+            switchback.seed = 0
+            switchback.identity = ("unreadable", object())
+            switchback.generation = 0
+            return switchback
+
+    def period(self, now):
+        """floor((now - startAt) / periodMs), as the Collector computes it;
+        None before the anchor, for an unservable schedule and on the legacy
+        path."""
+        if isinstance(now, float) and math.isfinite(now):
+            now = math.floor(now)
+        if not self.servable or self.sources is None or \
+                not isinstance(now, int) or now < self.start_at:
+            return None
+        return (now - self.start_at) // self.period_ms
+
+
+def _source(assignment):
+    # The assignment whose state (retirement) governs this one: the slot a
+    # copy, a wrapper or an SDK hook view was made from (each keeps its
+    # switchback_slot), else the assignment itself.
+    slot = getattr(assignment, "switchback_slot", None)
+    return slot if slot is not None else assignment
+
+
+def _switchback_slot(assignment):
+    # An override can wrap an assignment instead of copying its type.
+    # Classify the wrapper only if it still points to a real SDK slot.
+    slot = getattr(assignment, "switchback_slot", None)
+    if isinstance(slot, _SwitchbackAssignment):
+        return slot
+    return None
+
+
+def _close_scope(scope, scopes, assignment):
+    # A scope that looked a switchback up has ended: merge its lookups into
+    # the enclosing scope, then return the reading (and whether it was
+    # explicit) of the slot, copy or wrapper the override returned.
+    lookups = scope[2]
+    if scopes:
+        # A slot first looked up by a nested read is attributed to the
+        # enclosing read too, unless that read looked it up itself. A copy
+        # made in the nested read keeps that read's lookup.
+        parent = scopes[-1]
+        if parent[2] is None:
+            parent[2] = {}
+            parent[3] = {}
+        for slot, at in lookups.items():
+            if slot not in parent[2]:
+                parent[2][slot] = at
+                parent[3][slot] = scope[3][slot]
+        if parent[4] is None:
+            parent[4] = []
+        parent[4].append(scope)
+        if scope[4] is not None:
+            parent[4].extend(scope[4])
+    # The reading the returned slot (or a copy of it) was resolved at in
+    # this scope, whichever of the override's super() lookups produced it
+    # (an explicit exposed_at it passed included).
+    copied = getattr(assignment, "_copied_lookup", None)
+    if copied is not None and (
+            copied[0] is scope or scope[4] is not None and
+            any(nested is copied[0] for nested in scope[4])):
+        return copied[1], copied[2]
+    # A non-native wrapper points back to the slot it wrapped. Native
+    # copies use their own scope token, never the source slot's possibly
+    # newer lookup.
+    slot = assignment if isinstance(assignment, _SwitchbackAssignment) \
+        else _switchback_slot(assignment)
+    return lookups.get(slot), scope[3].get(slot, False)
+
+
+class _NoSwitchbackRead:
+    # Context._switchback_read until a switchback is first resolved, so a
+    # context without switchbacks never creates its thread-local.
+    __slots__ = ()
+    now = None
+    slot = None
+    explicit = False
+
+
+_NO_SWITCHBACK_READ = _NoSwitchbackRead()
+
+
+class _SwitchbackRead(threading.local):
+    # Per thread: the stack of override scopes (the innermost read's last),
+    # the reading the last handoff resolved a slot at, and the hook being
+    # forwarded. Class defaults, so reads are plain attribute loads.
+    resolved = None
+    forwarded = None
+    now = None
+    slot = None
+    explicit = False
+
+    def __init__(self):
+        self.scopes = []
+
+
+_NO_SWITCHBACK_NAMES = frozenset()
+# Read-only: _retain_switchback_period makes a context's own map first.
+_NO_SWITCHBACK_EPOCHS = types.MappingProxyType({})
+
+
+_MAX_IDENTITY_TOKENS = 100_000
+
+
+def _identity_value(value):
+    # Value and type, mappings in their order, so the same cluster map
+    # entries in another order are another identity. Encoded iteratively
+    # with explicit open/close markers, so deeply nested metadata cannot
+    # exhaust the stack; a value too large (or cyclic) to encode never
+    # equals another, which only starts a new epoch.
+    tokens = []
+    stack = [(False, value)]
+    while stack:
+        if len(tokens) > _MAX_IDENTITY_TOKENS:
+            return ("unbounded", object())
+        is_marker, item = stack.pop()
+        if is_marker:
+            tokens.append(item)
+        elif isinstance(item, Mapping):
+            tokens.append("{")
+            stack.append((True, "}"))
+            for key, child in reversed(list(item.items())):
+                stack.append((False, child))
+                stack.append((True, ("key", type(key).__name__, repr(key))))
+        elif isinstance(item, (list, tuple)):
+            tokens.append("[")
+            stack.append((True, "]"))
+            stack.extend((False, child) for child in reversed(item))
+        else:
+            tokens.append((type(item).__name__, repr(item)))
+    return tuple(tokens)
+
+
+def _switchback_identity(experiment, sources):
+    # Java sameSwitchbackIdentity: id, iteration, the ordered cluster map,
+    # the allow-list, startAt, periodMs and design, plus unitType on the
+    # legacy path. Seed, split and the analysis-only fields (carryover, burn
+    # windows, estimand) are not part of it.
+    return (
+        _identity_value(getattr(experiment, "id", None)),
+        _identity_value(getattr(experiment, "iteration", None)),
+        _identity_value(getattr(experiment, "switchbackClusters", None)),
+        _identity_value(getattr(experiment, "switchbackClusterValues", None)),
+        _identity_value(getattr(experiment, "switchbackStartAt", None)),
+        _identity_value(getattr(experiment, "switchbackPeriodMs", None)),
+        _identity_value(getattr(experiment, "switchbackDesignType", None)),
+        _identity_value(getattr(experiment, "unitType", None))
+        if sources is None else None)
+
+
+class _SwitchbackEpoch:
+    # The slots of one switchback experiment created under one generation:
+    # its bare-name slot (pre-anchor, unservable or legacy) and the indices
+    # of its period slots.
+    __slots__ = ("generation", "periods")
+
+    def __init__(self, generation):
+        self.generation = generation
+        self.periods = set()
+
+
+def _switchback_slot_key(experiment_name, period):
+    # A tuple, so no experiment name can collide with a period slot.
+    return experiment_name if period is None else (experiment_name, period)
+
 
 class ContextCustomFieldValue:
     type: Optional[str]
@@ -293,6 +576,23 @@ def _data_future_error(future: Future):
 
 
 class Context:
+    # Switchbacks. _switchback_names routes reads to the switchback path:
+    # the installed switchbacks plus every name that has an epoch (a former
+    # switchback keeps its name until a read drops its slots); other names
+    # take the unit path. _switchback_epochs maps a name to its cached
+    # period slots, _switchback_read holds, per thread, the time the current
+    # read resolved a switchback slot at, and the counter issues epoch
+    # generations. Class defaults (the epochs map and the thread-local are
+    # made on first use), so a context without switchbacks is built as
+    # cheaply as in 0.4.0.
+    _switchback_names = _NO_SWITCHBACK_NAMES
+    _switchback_epochs = _NO_SWITCHBACK_EPOCHS
+    _switchback_read = _NO_SWITCHBACK_READ
+    _switchback_generations = 0
+    # Set once a payload with a switchback is installed; never cleared, so
+    # a name a refresh turned ordinary keeps its override's timing scope.
+    _had_switchbacks = False
+
     def __init__(self,
                  clock: Clock, config: ContextConfig,
                  data_future: Future, data_provider: ContextDataProvider,
@@ -500,7 +800,22 @@ class Context:
                 # it and let the next read resolve it with the unit. Exposed
                 # ones are kept, as re-resolving would expose them twice.
                 for name, assignment in list(self.assignment_cache.items()):
-                    if assignment.unit_type == unit_type and \
+                    serving = assignment.switchback_serving
+                    linked = assignment._linked_types \
+                        if isinstance(assignment, _SwitchbackAssignment) \
+                        else None
+                    if serving is not None and \
+                            serving.status == switchback_serving.ABSENT and \
+                            (linked is None or unit_type in linked):
+                        # A switchback resolved before any linked unit was
+                        # set is resolved again now that one is (a unit it
+                        # does not link cannot change its serving). A
+                        # non-overridden one never published anything, so
+                        # it is dropped even if exposed.
+                        if not assignment.overridden or \
+                                self._retire(assignment):
+                            del self.assignment_cache[name]
+                    elif assignment.unit_type == unit_type and \
                             self._retire(assignment):
                         del self.assignment_cache[name]
         finally:
@@ -569,12 +884,30 @@ class Context:
         context_custom_fields = {}
         holdouts_by_id = _index_holdouts(getattr(data, "holdouts", None))
         previous_index = self.index if holdouts_by_id else None
+        switchbacks = []
+        # Looked up once per payload, not per variant: this offsets the
+        # switchback check below, so a payload without switchbacks installs
+        # as fast as in 0.4.0.
+        parse = self.variable_parser.parse
 
         for experiment in data.experiments:
             experiment_variables = ExperimentVariables()
             experiment_variables.data = experiment
-            experiment_variables.variables = []
-            if holdouts_by_id:
+            experiment_variables.variables = parsed = []
+            try:
+                # Plain attribute access (the class default is None), and a
+                # string compared only when one is set: this runs for every
+                # experiment of every payload. An object without the field
+                # is a unit experiment.
+                randomization = experiment.randomizationType
+            except AttributeError:
+                randomization = None
+            if randomization is not None and randomization == "switchback":
+                # Holdouts never apply to a switchback.
+                experiment_variables.switchback = \
+                    _Switchback.installed(experiment)
+                switchbacks.append(experiment_variables)
+            elif holdouts_by_id:
                 holdouts = _applicable_holdouts(
                     getattr(experiment, "holdoutIds", None), holdouts_by_id)
                 previous = previous_index.get(experiment.name)
@@ -586,7 +919,7 @@ class Context:
             for variant in experiment.variants:
                 if variant.config is not None and len(variant.config) > 0:
                     try:
-                        variables = self.variable_parser.parse(
+                        variables = parse(
                             self,
                             experiment.name,
                             variant.name,
@@ -600,7 +933,7 @@ class Context:
                                 EventType.ERROR,
                                 f"Failed to parse variant config for {experiment.name}/{variant.name}"
                             )
-                            experiment_variables.variables.append({})
+                            parsed.append({})
                             continue
 
                         for key in variables:
@@ -616,15 +949,15 @@ class Context:
                                     position -= 1
                                 entries.insert(position,
                                                experiment_variables)
-                        experiment_variables.variables.append(variables)
+                        parsed.append(variables)
                     except Exception as e:
                         self.log_event(
                             EventType.ERROR,
                             f"Error parsing variant {experiment.name}/{variant.name}: {e}"
                         )
-                        experiment_variables.variables.append({})
+                        parsed.append({})
                 else:
-                    experiment_variables.variables.append({})
+                    parsed.append({})
             index[experiment.name] = experiment_variables
 
             if experiment.customFieldValues is not None:
@@ -649,7 +982,30 @@ class Context:
             if keep_ready and self.data is not None and not self.failed:
                 return False
 
+            for experiment_variables in switchbacks:
+                # The previous generation is kept only while the previous
+                # definition was a switchback with the same identity; any
+                # other transition (a change, a unit definition, a removal)
+                # starts a new epoch, even one that was never looked up.
+                previous = self.index.get(experiment_variables.data.name)
+                switchback = experiment_variables.switchback
+                if previous is not None and previous.switchback is not None \
+                        and previous.switchback.identity == \
+                        switchback.identity:
+                    switchback.generation = previous.switchback.generation
+                else:
+                    self._switchback_generations += 1
+                    switchback.generation = self._switchback_generations
+
             self.index = index
+            if switchbacks:
+                self._had_switchbacks = True
+            if switchbacks or self._switchback_epochs:
+                self._switchback_names = frozenset(
+                    [e.data.name for e in switchbacks] +
+                    list(self._switchback_epochs))
+            else:
+                self._switchback_names = _NO_SWITCHBACK_NAMES
             self.index_variables = index_variables
             self.context_custom_fields = context_custom_fields
             self._holdouts_by_id = holdouts_by_id
@@ -801,6 +1157,7 @@ class Context:
             self.index = {}
             self.index_variables = {}
             self._holdouts_by_id = {}
+            self._switchback_names = frozenset(self._switchback_epochs)
             self.data = ContextData()
             self.failed = True
             self.ready_error = exception
@@ -1069,15 +1426,15 @@ class Context:
         return self._variable_value(key, default_value, False)
 
     def _variable_value(self, key: str, default_value: object, expose: bool,
-                        attempt: int = 1, offered=None):
+                        attempt: int = 1, offered=None, now=None):
         retry = attempt < _MAX_EXPOSURE_ATTEMPTS
         if offered is None and expose:
             # Holdout arms this public read offered a queue_exposure
             # override, kept across attempts so a declined arm is offered
             # once per read (the next read offers it again).
             offered = set()
-        assignment, invalidated, deferred = self._variable_assignment(
-            key, expose, retry, offered)
+        assignment, invalidated, deferred, now, resolved_at = \
+            self._variable_assignment(key, expose, retry, offered, now)
         if invalidated:
             if retry:
                 # set_unit added a unit or a refresh replaced the data during
@@ -1085,18 +1442,20 @@ class Context:
                 # before exposing any experiment (peek too, so it never
                 # returns a value no single state would give).
                 return self._variable_value(key, default_value, expose,
-                                            attempt + 1, offered)
+                                            attempt + 1, offered, now)
             # Out of attempts and still not one coherent state: neither
             # payload alone gave this winner, so return the default and
             # expose nothing.
             return default_value
         if expose and assignment is not None and \
                 not assignment.exposed.value and \
-                not self._expose_winner(assignment):
+                not (self._expose_switchback(assignment, resolved_at)
+                     if resolved_at is not None
+                     else self._expose_winner(assignment)):
             if retry:
                 # set_unit retired the winner in between: walk it again.
                 return self._variable_value(key, default_value, expose,
-                                            attempt + 1, offered)
+                                            attempt + 1, offered, now)
             # Out of attempts with the winner still retired: like an
             # invalidated walk, return the default rather than the value of
             # a winner that was never exposed.
@@ -1123,7 +1482,7 @@ class Context:
         return self._expose(assignment, offer_holdouts=False)
 
     def _variable_assignment(self, key: str, expose: bool,
-                             retry: bool = False, offered=None):
+                             retry: bool = False, offered=None, now=None):
         # Port of the Java SDK's getVariableAssignment: the candidates are
         # the experiments defining the key in any variant, in id order, and
         # the first one the unit is assigned to, overridden in or
@@ -1140,8 +1499,10 @@ class Context:
         # Java. Returns the winner, whether set_unit added a unit or a
         # refresh replaced the data during the walk (which makes the caller
         # walk again or, out of attempts, return the default; an invalidated
-        # walk offers no holdouts), and the losers whose shared holdout arms
-        # were left for the winner's exposure.
+        # walk offers no holdouts), the losers whose shared holdout arms
+        # were left for the winner's exposure, the walk's clock reading
+        # (None until a switchback was visited) and the reading a switchback
+        # winner was resolved at (None for a unit winner).
         units_seq = self._units_seq
         try:
             # The write side, like Concurrency.get_rw: this lock's read side
@@ -1155,8 +1516,66 @@ class Context:
         suppressed_fallback = None
         pending = None
         deferred = ()
+        # The first switchback the walk visits reads the clock once, and
+        # every later switchback in the walk resolves (and the winner is
+        # exposed) at that reading; unit candidates keep their own timing.
+        # A retry of the same read keeps it, so one read resolves every
+        # switchback in one period. An overridden get_assignment that passes
+        # its own exposed_at to super() chooses that slot's time instead.
+        resolved_at = None
         for experiment in list(experiments):
-            assignment = self.get_assignment(experiment.data.name)
+            name = experiment.data.name
+            candidate_at = None
+            if name in self._switchback_names:
+                if now is None:
+                    now = self.clock.millis()
+                assignment = self._assignment_at(name, None, now)
+                if _switchback_slot(assignment) is not None:
+                    candidate_at = self._resolved_time(assignment, now)
+            elif now is None:
+                # A refresh may make the name a switchback in between: then
+                # get_assignment's handoff resolved it, and its reading is
+                # the walk's if it is that slot's. Through an override, the
+                # read has its own scope, and a slot, copy or wrapper it
+                # returns keeps its lookup's reading.
+                scoped = self._had_switchbacks and (
+                    type(self) is not Context and
+                    type(self).get_assignment is not Context.get_assignment or
+                    "get_assignment" in self.__dict__ and self._scoped_override())
+                if scoped:
+                    assignment, scoped_at, scoped_explicit = \
+                        self._scoped_lookup(name, None, None)
+                else:
+                    assignment = self.get_assignment(name)
+                if (type(assignment) is not Assignment or
+                        assignment.switchback_slot is not None) and \
+                        _switchback_slot(assignment) is not None:
+                    handed = scoped_at if scoped \
+                        else self._read_time_of(assignment)
+                    if handed is None:
+                        # A nested read replaced the handoff's reading, or
+                        # the override returned a copy: resolve again, at the
+                        # time the override's own lookup chooses.
+                        now = self.clock.millis()
+                        assignment = self._assignment_at(name, None, now)
+                        if _switchback_slot(assignment) is not None:
+                            candidate_at = self._resolved_time(assignment, now)
+                    elif (scoped_explicit if scoped else
+                          getattr(self._switchback_read, "explicit", False)):
+                        # The candidate's own (explicit) time; the walk's
+                        # shared reading is the clock's.
+                        candidate_at = handed
+                        now = self.clock.millis()
+                    else:
+                        now = candidate_at = handed
+            else:
+                # The unit path first, through an overridden get_assignment
+                # when a subclass has one (its released signature has no
+                # switchback parameters); if a refresh turned the name into
+                # a switchback mid-read, the walk's reading still applies.
+                assignment = self._unit_first_at(name, now)
+                if _switchback_slot(assignment) is not None:
+                    candidate_at = self._resolved_time(assignment, now)
             # A refresh removed the indexed experiment after the index was
             # read: neither its placeholder (id 0) nor a cached override of it
             # may win. The identity check keeps warm reads lock-free.
@@ -1170,6 +1589,7 @@ class Context:
             if assignment.assigned or assignment.overridden or \
                     assignment.rule_override:
                 winner = assignment
+                resolved_at = candidate_at
                 break
             if assignment.suppressed and suppressed_fallback is None:
                 suppressed_fallback = assignment
@@ -1212,11 +1632,19 @@ class Context:
             # offered the holdouts.
             invalidated = self._units_seq != units_seq or \
                 self.index is not index
-        return winner, invalidated, deferred
+        return winner, invalidated, deferred, now, resolved_at
 
     def peek_treatment(self, experiment_name: str):
         self.check_ready(True)
-
+        if self._had_switchbacks and (
+                type(self) is not Context and
+                type(self).get_assignment is not Context.get_assignment or
+                "get_assignment" in self.__dict__ and self._scoped_override()):
+            # A peek through an override has its own timing scope, so a
+            # peek it makes while resolving an experiment reads the clock
+            # afresh and never moves the outer read's lookup time.
+            return self._scoped_lookup(experiment_name, None,
+                                       None)[0].variant
         return self.get_assignment(experiment_name).variant
 
     def get_unit_hash(self, unit_type: str, unit_uid):
@@ -1231,15 +1659,184 @@ class Context:
 
     def get_treatment(self, experiment_name: str, exposed_at: int = None):
         self.check_ready(True)
-        assignment = self.get_assignment(experiment_name, exposed_at=exposed_at)
-        if (not assignment.exposed.value or assignment.holdouts_pending) and \
-                not self._expose(assignment):
-            for _ in range(_MAX_EXPOSURE_ATTEMPTS - 1):
+        if experiment_name in self._switchback_names:
+            return self._switchback_treatment(experiment_name, exposed_at)
+        # A definition a refresh made a switchback in between is handed off
+        # by get_assignment; _expose_at exposes it at the reading that
+        # handoff took for this slot, else resolves it afresh.
+        scoped = self._had_switchbacks and (
+            type(self) is not Context and
+            type(self).get_assignment is not Context.get_assignment or
+            "get_assignment" in self.__dict__ and self._scoped_override())
+        if scoped:
+            # _scoped_lookup, inlined on the most common read.
+            read = self._switchback_read
+            if read is _NO_SWITCHBACK_READ:
+                read = self._make_switchback_read()
+            scope = [experiment_name, None, None, None, None]
+            scopes = read.scopes
+            scopes.append(scope)
+            try:
                 assignment = self.get_assignment(experiment_name,
                                                  exposed_at=exposed_at)
-                if assignment.exposed.value or self._expose(assignment):
+            finally:
+                scopes.pop()
+            scoped_at = None if scope[2] is None else \
+                _close_scope(scope, scopes, assignment)[0]
+        else:
+            assignment = self.get_assignment(experiment_name,
+                                             exposed_at=exposed_at)
+        # An ordinary assignment takes one attribute read; anything else
+        # (a wrapper or an Assignment copy an override returns) is checked
+        # for the SDK slot it came from.
+        switchback = (type(assignment) is not Assignment or
+                      assignment.switchback_slot is not None) and \
+            _switchback_slot(assignment) is not None
+        resolved_at = None
+        if switchback:
+            # The reading the returned slot, copy or wrapper was looked up
+            # at: kept, so it is neither resolved again nor moved.
+            resolved_at = scoped_at if scoped \
+                else self._read_time_of(assignment)
+            if resolved_at is None:
+                return self._switchback_treatment(experiment_name,
+                                                  exposed_at)
+        if not switchback and exposed_at is not None and \
+                self._non_finite(exposed_at):
+            # As for a switchback, a non-finite time publishes nothing (its
+            # holdouts included). The variant does not depend on the time,
+            # so it is served; the assignment stays unexposed, and a later
+            # read exposes it at its own time.
+            return assignment.variant
+        if (not assignment.exposed.value or assignment.holdouts_pending) and \
+                not (self._expose_at(assignment, resolved_at) if switchback
+                     else self._expose(assignment)):
+            for _ in range(_MAX_EXPOSURE_ATTEMPTS - 1):
+                # A refresh may have made the name a switchback since the
+                # first attempt: the retry then resolves and exposes it at
+                # one reading of its own, as a switchback read does.
+                if experiment_name in self._switchback_names:
+                    return self._switchback_treatment(experiment_name,
+                                                      exposed_at)
+                # The retry reads in its own scope as the first attempt
+                # did, so a nested read cannot move its lookup's time.
+                if scoped:
+                    assignment, scoped_at, _ = self._scoped_lookup(
+                        experiment_name, exposed_at, None, treatment=True)
+                else:
+                    assignment = self.get_assignment(experiment_name,
+                                                     exposed_at=exposed_at)
+                resolved_at = None
+                if (type(assignment) is not Assignment or
+                        assignment.switchback_slot is not None) and \
+                        _switchback_slot(assignment) is not None:
+                    resolved_at = scoped_at if scoped \
+                        else self._read_time_of(assignment)
+                    if resolved_at is None:
+                        return self._switchback_treatment(experiment_name,
+                                                          exposed_at)
+                if self._ordinary_non_finite(assignment, exposed_at):
+                    return assignment.variant
+                if assignment.exposed.value or \
+                        self._expose_at(assignment, resolved_at):
                     break
         return assignment.variant
+
+    def _switchback_treatment(self, experiment_name, exposed_at):
+        # Each attempt resolves and exposes at one clock reading of its own
+        # (exposed_at when given, so a historic exposure lands in the period
+        # it names), carried by this call rather than per thread, so a
+        # nested read cannot move it.
+        for _ in range(_MAX_EXPOSURE_ATTEMPTS):
+            now = exposed_at if exposed_at is not None else \
+                self.clock.millis()
+            assignment = self._assignment_at(experiment_name, exposed_at, now,
+                                             treatment=True)
+            if self._ordinary_non_finite(assignment, exposed_at):
+                # The handoff resolved an ordinary assignment (a refresh
+                # made the name one): published nothing, as get_treatment.
+                return assignment.variant
+            resolved_at = self._resolved_time(assignment, now)
+            # An ordinary assignment the route resolved (a redirect or a
+            # refresh) retries its pending holdouts, as get_treatment does.
+            done = assignment.exposed.value and not (
+                assignment.holdouts_pending and
+                _switchback_slot(assignment) is None)
+            if done or self._expose_at(assignment, resolved_at):
+                break
+        return assignment.variant
+
+    def _unit_first_at(self, experiment_name, now):
+        if getattr(self.get_assignment, "__func__", None) is not \
+                Context.get_assignment:
+            # A subclass override is consulted for a unit candidate, as in
+            # 0.4.0; a switchback it hands back is resolved again at the
+            # walk's reading.
+            return self._override_assignment_at(experiment_name, None, now)
+        assignment = self._get_unit_assignment(experiment_name, None)
+        if assignment is not None:
+            return assignment
+        return self._assignment_at(experiment_name, None, now)
+
+    def _assignment_at(self, experiment_name, exposed_at, now,
+                       treatment=False):
+        if getattr(self.get_assignment, "__func__", None) is not \
+                Context.get_assignment:
+            return self._override_assignment_at(experiment_name, exposed_at,
+                                                now, treatment)
+        if experiment_name in self._switchback_names:
+            assignment = self._get_switchback_assignment(
+                experiment_name, exposed_at, now)
+            if assignment is not None:
+                return assignment
+        return self._get_assignment_at(experiment_name, exposed_at, now)
+
+    def _override_assignment_at(self, experiment_name, exposed_at, now,
+                                treatment=False):
+        # As _scoped_lookup, recording the returned assignment's reading on
+        # the thread for _resolved_time.
+        assignment, at, _ = self._scoped_lookup(experiment_name, exposed_at,
+                                                now, treatment)
+        self._switchback_read.resolved = (assignment, at) \
+            if at is not None else None
+        return assignment
+
+    def _scoped_lookup(self, experiment_name, exposed_at, now,
+                       treatment=False):
+        # Scope the clock reading to this lookup, not to the last lookup on
+        # the thread. A released-signature override can call super(), copy
+        # its result and perform nested reads without losing its changes or
+        # moving the outer exposure into the nested read's period. Returns
+        # the override's result, the reading the returned slot (or a copy
+        # or wrapper of it) was looked up at in this scope (else None), and
+        # whether that lookup passed an explicit time.
+        read = self._switchback_read
+        if read is _NO_SWITCHBACK_READ:
+            read = self._make_switchback_read()
+        # [name, walk reading, {slot: its latest time} or None until the
+        # first switchback lookup, {slot: whether that lookup passed an
+        # explicit time}, nested scopes merged into this one]; the list
+        # itself is the copy scope token.
+        scope = [experiment_name, now, None, None, None]
+        scopes = read.scopes
+        scopes.append(scope)
+        try:
+            # The released calling convention: get_treatment always passed
+            # exposed_at as a keyword (None included), and variable walks and
+            # peeks passed the name alone, so every override signature that
+            # worked with a read API in 0.4.0 keeps working with it.
+            if exposed_at is None and not treatment:
+                assignment = self.get_assignment(experiment_name)
+            else:
+                assignment = self.get_assignment(experiment_name,
+                                                 exposed_at=exposed_at)
+        finally:
+            scopes.pop()
+        if scope[2] is None:
+            # No switchback was looked up in this scope: nothing the
+            # override returns carries a reading from it.
+            return assignment, None, False
+        return (assignment,) + _close_scope(scope, scopes, assignment)
 
     def get_variable_keys(self):
         """Map each variable key to the name of one experiment defining it.
@@ -1291,7 +1888,7 @@ class Context:
     def _get_custom_field(self, experiment_name: str, key: str, field_attr: str):
         self.check_ready(True)
 
-        result = None
+        field = None
         try:
             self.data_lock.acquire_read()
 
@@ -1299,17 +1896,21 @@ class Context:
                 custom_field_value = self.context_custom_fields[experiment_name]
                 if key in custom_field_value:
                     field = custom_field_value[key]
-                    if field_attr == 'value':
-                        result = self._coerce_custom_field_value(
-                            experiment_name, key, field.type, field.value
-                        )
-                    else:
-                        result = getattr(field, field_attr)
-
         finally:
             self.data_lock.release_read()
 
-        return result
+        if field is None:
+            return None
+        # Coerced after the lock is released: a json value runs the
+        # customer's variable parser and may log an error to the customer's
+        # event logger, either of which may read the context, and a read
+        # takes data_lock's write side, which cannot be upgraded to while
+        # another thread holds the read side here.
+        if field_attr == 'value':
+            return self._coerce_custom_field_value(
+                experiment_name, key, field.type, field.value
+            )
+        return getattr(field, field_attr)
 
     def _coerce_custom_field_value(self, experiment_name, key, field_type, raw_value):
         # Parse the stored raw value lazily, matching the canonical JS SDK:
@@ -1383,14 +1984,15 @@ class Context:
         return attrs
 
     def _resolve_rule(self, experiment: Experiment,
-                      unit_pinned_missing: bool = False):
+                      unit_pinned_missing: bool = False, unit_type=None):
         """The variant the first matching assignment rule selects and whether
         it is the no-unit result, or (None, False)
         when no rule matches or the matching rule does not fit the
         experiment (a variant out of range or a split of the wrong length).
         Like the JS SDK's _resolveRule, a split whose unit is not set (or is
         pinned as missing) selects the experiment's no-unit result, its
-        fullOnVariant."""
+        fullOnVariant. A switchback passes its serving unit's type, which
+        a split rule randomizes over instead of the experiment's unitType."""
         if not experiment.assignmentRules:
             return None, False
         # Parsed once per rules text, like JS's entry.rules; only a refresh
@@ -1414,7 +2016,8 @@ class Context:
             if 0 <= action.variant < variant_count:
                 return action.variant, False
             return None, False
-        unit_type = experiment.unitType
+        if unit_type is None:
+            unit_type = experiment.unitType
         if len(action.split) != variant_count:
             return None, False
         if unit_pinned_missing or unit_type not in self.units:
@@ -1451,9 +2054,168 @@ class Context:
                 return False
         return True
 
-    def get_assignment(self, experiment_name: str, exposed_at: int = None):
+    def _get_assignment_at(self, experiment_name, exposed_at, now):
+        # A definition can change again during either handoff. Retry here,
+        # never let the internal route-mismatch sentinel escape to callers.
+        # The time a switchback slot was resolved at is kept for the
+        # exposure of this read only.
+        read = self._switchback_read
+        if read is _NO_SWITCHBACK_READ:
+            read = self._make_switchback_read()
+        scopes = getattr(read, "scopes", None)
+        scope = scopes[-1] if scopes else None
+        if scope is not None and scope[0] == experiment_name and \
+                exposed_at is None and now is None:
+            # The override passed no time: the outer read's reading holds.
+            # An explicit exposed_at it passed to super() chooses instead.
+            now = scope[1]
+        read.now = None
+        read.slot = None
+        read.explicit = False
+        handed_off = False
+        stalled = 0
+        index = None
+        while True:
+            # After the unit path handed off, its definition is (or was) a
+            # switchback: consult the switchback path whatever the name
+            # route says, so a stale route cannot spin this loop. A refresh
+            # changing the definition between the two paths repeats it; a
+            # repeat without one is a routing bug, which must fail fast
+            # rather than hang the read.
+            if handed_off:
+                if self.index is index:
+                    stalled += 1
+                    if stalled >= _MAX_STALLED_HANDOFFS:
+                        return self._stalled_handoff(experiment_name)
+                else:
+                    stalled = 0
+            index = self.index
+            if handed_off or experiment_name in self._switchback_names:
+                if now is None:
+                    now = exposed_at if exposed_at is not None else \
+                        self.clock.millis()
+                assignment = self._get_switchback_assignment(
+                    experiment_name, exposed_at, now)
+                if assignment is not None:
+                    # The reading travels with the slot it resolved: a
+                    # nested read (a get_assignment override peeking at
+                    # another switchback) replaces both, so a caller that
+                    # finds another slot here knows the reading is not its.
+                    read.now = now
+                    read.slot = assignment
+                    # A time the caller passed (an override's exposed_at)
+                    # governs this slot only, never a shared walk reading.
+                    read.explicit = exposed_at is not None
+                    if scope is not None:
+                        # Keyed by the slot, so a lookup the override makes
+                        # under another name (a redirect) is recorded too:
+                        # only the slot it returns is ever matched.
+                        assignment._lookup_read = read
+                        if scope[2] is None:
+                            scope[2] = {}
+                            scope[3] = {}
+                        scope[2][assignment] = now
+                        scope[3][assignment] = exposed_at is not None
+                    return assignment
+            assignment = self._get_unit_assignment(experiment_name, exposed_at)
+            if assignment is not None:
+                return assignment
+            handed_off = True
+
+    @staticmethod
+    def _non_finite(value):
+        return isinstance(value, float) and not math.isfinite(value)
+
+    def _scoped_override(self):
+        # A get_assignment override, in a context that has (or had)
+        # switchbacks: its reads get their own timing scope, so a slot, copy
+        # or wrapper it returns keeps its lookup's time and a nested read
+        # cannot move it.
+        # Callers check _had_switchbacks first and inline the class check,
+        # so contexts that never had a switchback pay nothing more and
+        # this only runs for a method assigned on the instance. The class
+        # attribute, unless an instance attribute shadows it.
+        method = self.__dict__.get("get_assignment")
+        if method is None:
+            return type(self).get_assignment is not Context.get_assignment
+        return getattr(method, "__func__", None) is not Context.get_assignment
+
+    def _ordinary_non_finite(self, assignment, exposed_at):
+        # A non-finite read of an assignment that is not an SDK switchback
+        # slot (or a copy or wrapper of one) publishes nothing: no time to
+        # stamp it with. A switchback slot keeps its own reading.
+        return exposed_at is not None and self._non_finite(exposed_at) and \
+            _switchback_slot(assignment) is None
+
+    @staticmethod
+    def _silent_control(experiment_name):
+        # Control with nothing recorded, cached nowhere.
+        assignment = _SwitchbackAssignment()
+        assignment.name = experiment_name
+        assignment.switchback = True
+        assignment.switchback_slot = assignment
+        assignment.switchback_silent = True
+        assignment.eligible = False
+        return assignment
+
+    def _stalled_handoff(self, experiment_name):
+        # Neither path would resolve the name under one unchanged payload.
+        # Serve control and record nothing for this experiment, and report
+        # it, instead of spinning. The placeholder has no variables, so a
+        # variable walk moves on to the key's next candidate.
+        self.log_event(
+            EventType.ERROR,
+            f"Switchback routing did not settle for experiment "
+            f"'{experiment_name}'; serving control")
+        return self._silent_control(experiment_name)
+
+    def _resolved_time(self, assignment, default):
+        # The reading an overridden get_assignment's lookup resolved
+        # `assignment` at (see _override_assignment_at), else `default`.
+        resolved = getattr(self._switchback_read, "resolved", None)
+        if resolved is not None and resolved[0] is assignment and \
+                resolved[1] is not None:
+            return resolved[1]
+        return default
+
+    def _read_time_of(self, assignment):
+        # The reading this thread's last handoff resolved `assignment` at,
+        # or None when a nested read resolved another slot since.
+        read = self._switchback_read
+        return read.now if read.slot is assignment else None
+
+    def _make_switchback_read(self):
+        # Made once, under the data lock, so two first switchback reads on
+        # different threads share it.
+        try:
+            self.data_lock.acquire_write()
+            if self._switchback_read is _NO_SWITCHBACK_READ:
+                self._switchback_read = _SwitchbackRead()
+            return self._switchback_read
+        finally:
+            self.data_lock.release_write()
+
+    def _get_unit_assignment(self, experiment_name, exposed_at):
+        # None when the installed definition turns out to be a switchback.
+        # Context's own body, not self.get_assignment: a subclass may
+        # override get_assignment with its released signature, which has no
+        # _unit_only.
+        return Context.get_assignment(self, experiment_name, exposed_at,
+                                      _unit_only=True)
+
+    def get_assignment(self, experiment_name: str, exposed_at: int = None,
+                       *, _unit_only: bool = False):
+        # One body for unit experiments, so their reads cost what they did
+        # in 0.4.0 plus this routing check, the only one a unit read makes.
+        # A switchback (routed by name, or a definition a refresh made one
+        # in between) is handed off to _get_assignment_at once no lock is
+        # held; _unit_only (the handoff's own unit attempt) returns None
+        # instead.
+        if not _unit_only and experiment_name in self._switchback_names:
+            return self._get_assignment_at(experiment_name, exposed_at, None)
         checked_seq = None
         fill = None
+        handoff = False
         try:
             self.context_lock.acquire_read()
 
@@ -1463,7 +2225,15 @@ class Context:
                 experiment, failed = self._get_experiment_state(
                     experiment_name)
 
-                if assignment.data_failed and not failed:
+                if (experiment is not None and
+                        experiment.switchback is not None) or \
+                        assignment.switchback:
+                    # Now a switchback, or a switchback slot left under the
+                    # bare name by a definition that is now a unit
+                    # experiment: the unit path never reuses it. The handoff
+                    # drops it.
+                    handoff = True
+                elif assignment.data_failed and not failed:
                     # Computed before a refresh recovered the context; its
                     # placeholder exposure was dropped, so recompute.
                     pass
@@ -1511,6 +2281,9 @@ class Context:
         finally:
             self.context_lock.release_read()
 
+        if handoff:
+            return self._hand_off(experiment_name, exposed_at, _unit_only)
+
         if fill is not None:
             # A kept override without variables (cached before an id-0
             # experiment was known, or overridden to a variant it did not
@@ -1524,13 +2297,22 @@ class Context:
                 self.data_lock.acquire_read()
                 experiment = self.index.get(experiment_name, None)
                 if experiment is not None and \
-                        fill.id == experiment.data.id and \
-                        0 <= fill.variant < len(experiment.data.variants):
-                    fill.variables = experiment.variables[fill.variant]
-                return fill
+                        experiment.switchback is not None:
+                    # A refresh made the name a switchback after the routing
+                    # check above: the cached unit override (and its
+                    # holdouts) must not be filled, served or exposed.
+                    handoff = True
+                else:
+                    if experiment is not None and \
+                            fill.id == experiment.data.id and \
+                            0 <= fill.variant < \
+                            len(experiment.data.variants):
+                        fill.variables = experiment.variables[fill.variant]
+                    return fill
             finally:
                 self.data_lock.release_read()
                 self.context_lock.release_write()
+            return self._hand_off(experiment_name, exposed_at, _unit_only)
 
         if checked_seq is not None:
             # Attributes or the assignment rules changed since the assignment
@@ -1546,6 +2328,9 @@ class Context:
                 if self.assignment_cache.get(experiment_name) is assignment:
                     experiment = self.get_experiment(experiment_name)
                     if experiment is not None and \
+                            experiment.switchback is not None:
+                        handoff = True
+                    elif experiment is not None and \
                             experiment_matches(experiment.data, assignment) and \
                             _holdout_set_matches(experiment, assignment):
                         rule_key = _rule_key(experiment.data)
@@ -1566,19 +2351,47 @@ class Context:
                             return assignment
             finally:
                 self.context_lock.release_write()
+            if handoff:
+                return self._hand_off(experiment_name, exposed_at, _unit_only)
 
+        assignment = self._resolve_unit_assignment(experiment_name,
+                                                   exposed_at)
+        if assignment is None:
+            return self._hand_off(experiment_name, exposed_at, _unit_only)
+        return assignment
+
+    def _hand_off(self, experiment_name, exposed_at, unit_only):
+        # The definition is (or was) a switchback: the handoff resolves it,
+        # or, for its own unit attempt, None makes it try the switchback path
+        # again.
+        if unit_only:
+            return None
+        return self._get_assignment_at(experiment_name, exposed_at, None)
+
+    def _resolve_unit_assignment(self, experiment_name, exposed_at):
+        # None when the installed definition turns out to be a switchback.
         try:
             self.context_lock.acquire_write()
             # The holdout definitions are read with the experiment, so a
             # concurrent refresh cannot mix two payloads in one decision.
             experiment, failed, holdouts_by_id = \
                 self._get_resolution_state(experiment_name)
+            if experiment is not None and experiment.switchback is not None:
+                return None
+            if experiment_name in self._switchback_epochs:
+                # The name was a switchback until a refresh: drop its stale
+                # slots before installing the unit slot, as Java does, so a
+                # later epoch cleanup cannot remove (and re-expose) it.
+                self._drop_switchback_epoch(experiment_name)
+                self._prune_switchback_names()
             assignment = Assignment()
             assignment.name = experiment_name
             assignment.eligible = True
             assignment.data_failed = failed
 
-            if exposed_at:
+            # A non-finite time (inf, -inf, nan) is not a JSON number and
+            # selects no exposure time; the cached assignment never keeps it.
+            if exposed_at and not self._non_finite(exposed_at):
                 assignment.exposedAt = exposed_at
 
             if experiment is not None and experiment.holdouts is not None:
@@ -1678,6 +2491,355 @@ class Context:
         finally:
             self.context_lock.release_write()
 
+    def _get_switchback_assignment(self, experiment_name, exposed_at, now):
+        """The switchback slot for experiment_name at `now`, or None when it
+        is not a switchback, for the unit path to resolve.
+
+        Port of the Java SDK's switchback branch of getAssignment: each
+        period of a switchback has its own slot (the bare name before the
+        anchor, for an unservable schedule and on the legacy path), so a new
+        period resolves and exposes again. The slots of an epoch are dropped
+        together, lazily, once a refresh changes the switchback's identity.
+        """
+        try:
+            self.context_lock.acquire_read()
+            experiment, _ = self._get_experiment_state(experiment_name)
+            switchback = experiment.switchback \
+                if experiment is not None else None
+            epoch = self._switchback_epochs.get(experiment_name)
+            if switchback is None and epoch is None:
+                return None
+            if now is None:
+                now = exposed_at if exposed_at is not None else \
+                    self.clock.millis()
+            if switchback is not None and not self._non_finite(now) and (
+                    epoch is None or
+                    epoch.generation == switchback.generation):
+                # A non-finite time maps to the bare-name key a pending or
+                # unservable schedule caches under, so it never reuses a
+                # cached slot; the write side serves it silent control.
+                cached = self.assignment_cache.get(_switchback_slot_key(
+                    experiment_name, switchback.period(now)))
+                if cached is not None and self._switchback_slot_current(
+                        experiment_name, cached, experiment, False):
+                    return cached
+        finally:
+            self.context_lock.release_read()
+
+        try:
+            self.context_lock.acquire_write()
+            experiment, failed = self._get_experiment_state(experiment_name)
+            switchback = experiment.switchback \
+                if experiment is not None else None
+            epoch = self._switchback_epochs.get(experiment_name)
+            if epoch is not None and (
+                    switchback is None or
+                    epoch.generation != switchback.generation):
+                self._drop_switchback_epoch(experiment_name)
+            if switchback is None:
+                self._prune_switchback_names()
+                return None
+            if self._non_finite(now):
+                # A non-finite time selects no period and cannot be an
+                # exposure time (not a JSON number): silent control, before
+                # any precedence (full-on, rules) could serve and expose.
+                # Checked under the write lock, against the installed
+                # definition, before the cache recheck.
+                return self._silent_control(experiment_name)
+
+            period = switchback.period(now)
+            slot_key = _switchback_slot_key(experiment_name, period)
+            # Rechecked: a concurrent caller may have installed this slot
+            # (the first call in a new period) between the two locks.
+            cached = self.assignment_cache.get(slot_key)
+            if cached is not None and self._switchback_slot_current(
+                    experiment_name, cached, experiment, True):
+                return cached
+
+            data = experiment.data
+            assignment = _SwitchbackAssignment()
+            assignment.name = experiment_name
+            assignment.eligible = True
+            assignment.data_failed = failed
+            assignment.switchback = True
+            assignment.switchback_slot = assignment
+            assignment.switchback_generation = switchback.generation
+            assignment._schedule = switchback
+            assignment._period = period
+            if switchback.sources is not None:
+                assignment._linked_types = switchback.sources[0]
+            elif isinstance(data.unitType, str):
+                assignment._linked_types = (data.unitType,)
+            else:
+                assignment._linked_types = ()
+            # Within one period slot the serving unit and cluster key are
+            # read once: a slot replaced in the same epoch, for example after
+            # set_attribute changed the audience, keeps its cluster.
+            cached_serving = cached.switchback_serving \
+                if cached is not None else None
+            if cached_serving is None or \
+                    cached_serving.status == switchback_serving.ABSENT:
+                cached_serving = self._resolve_switchback_serving(experiment,
+                                                                  now)
+            assignment.switchback_serving = cached_serving
+
+            if experiment_name in self.overrides:
+                assignment.id = data.id
+                assignment.unit_type = cached_serving.unit_type or \
+                    self._switchback_fallback_unit_type(experiment)
+                assignment.overridden = True
+                assignment.variant = self.overrides[experiment_name]
+            else:
+                self._resolve_switchback_variant(
+                    assignment, experiment, cached_serving, period,
+                    self.custom_assignments.get(experiment_name))
+
+            if 0 <= assignment.variant < len(data.variants or []):
+                assignment.variables = experiment.variables[assignment.variant]
+
+            self.assignment_cache[slot_key] = assignment
+            self._retain_switchback_period(experiment_name, switchback,
+                                           period)
+            return assignment
+        finally:
+            self.context_lock.release_write()
+
+    def _resolve_switchback_variant(self, assignment, experiment, serving,
+                                    period, custom):
+        # The Collector's switchback branch (R33): the serving resolution
+        # decides whether the experiment applies and under which unit. For
+        # an eligible cluster the Collector's assignExperiment order follows:
+        # assignment rules (a split rule randomizes over the serving unit),
+        # the audience, full-on, the schedule check, traffic (sticky on the
+        # serving unit's hash), custom assignment and then the draw over the
+        # raw cluster key. Holdouts never apply to a switchback.
+        data = experiment.data
+        assignment.id = data.id
+        assignment.iteration = data.iteration
+        assignment.traffic_split = data.trafficSplit
+        assignment.full_on_variant = data.fullOnVariant
+        assignment.attrs_seq = self._attrs_seq
+        assignment.rule_key = _rule_key(data)
+        assignment.switchback_custom = custom
+        assignment.variant = 0
+
+        if serving.status == switchback_serving.ABSENT:
+            assignment.unit_type = \
+                self._switchback_fallback_unit_type(experiment)
+            assignment.eligible = False
+            assignment.switchback_silent = True
+            return
+
+        unit_type = serving.unit_type
+        assignment.unit_type = unit_type
+        assignment.assigned = True
+        if serving.status == switchback_serving.INELIGIBLE:
+            # No value, units disagreeing, or a value outside the allow-list:
+            # control, and nothing is recorded. Rules, the audience and
+            # full-on are not evaluated.
+            assignment.eligible = False
+            assignment.switchback_silent = True
+            return
+
+        rule_variant, assignment.rule_missing_unit = self._resolve_rule(
+            data, unit_type=unit_type)
+        assignment.rule_variant = rule_variant
+        if rule_variant is not None:
+            # Recorded like a unit experiment's rule win.
+            assignment.assigned = False
+            assignment.rule_override = True
+            assignment.variant = rule_variant
+            return
+
+        if data.audience is not None and len(data.audience) > 0:
+            match = self.audience_matcher.evaluate(
+                data.audience, self._build_audience_attributes())
+            if match is not None:
+                assignment.audience_mismatch = not match.result
+        if data.audienceStrict and assignment.audience_mismatch:
+            # Recorded like a unit experiment's strict mismatch.
+            assignment.assigned = False
+            return
+        if data.fullOnVariant != 0:
+            assignment.variant = data.fullOnVariant
+            assignment.full_on = True
+            return
+        if period is None:
+            # Before the anchor or with an unservable schedule there is no
+            # draw: control, and nothing is recorded (the Java SDK's choice;
+            # the Collector would record it). This precedes traffic, so a
+            # traffic miss before the anchor is silent too.
+            assignment.eligible = False
+            assignment.switchback_silent = True
+            return
+
+        unit_hash = self.get_unit_hash(unit_type, serving.uid)
+        assigner = self.get_variant_assigner(unit_type, unit_hash)
+        if assigner.assign(data.trafficSplit, data.trafficSeedHi,
+                           data.trafficSeedLo) != 1:
+            # A traffic miss on an eligible cluster is recorded, as for a
+            # unit experiment.
+            assignment.eligible = False
+            return
+        if custom is not None:
+            assignment.variant = custom
+            assignment.custom = True
+            return
+        assignment.variant = switchback_assigner.assign(
+            serving.cluster_key, period, experiment.switchback.seed,
+            len(data.split))
+
+    def _switchback_slot_current(self, experiment_name, cached, experiment,
+                                 revalidate):
+        # Java isAssignmentCurrent for a switchback slot. On the read path
+        # (revalidate False) a slot whose rules or attributes changed is
+        # reported stale; the write path re-checks its rule and audience
+        # results and keeps it (with its exposed state) when both are
+        # unchanged.
+        if not cached.switchback or cached.switchback_generation != \
+                experiment.switchback.generation:
+            return False
+        if experiment_name in self.overrides:
+            return cached.overridden and \
+                cached.variant == self.overrides[experiment_name]
+        if cached.overridden:
+            return False
+        data = experiment.data
+        # A matching rule wins over a custom assignment, so a custom change
+        # is not staleness for it.
+        if not cached.rule_override and cached.switchback_custom != \
+                self.custom_assignments.get(experiment_name):
+            return False
+        if data.fullOnVariant != cached.full_on_variant or \
+                list(data.trafficSplit or []) != \
+                list(cached.traffic_split or []):
+            return False
+        serving = cached.switchback_serving
+        if serving is None or serving.status != switchback_serving.ELIGIBLE:
+            return True
+        rule_key = _rule_key(data)
+        if rule_key == cached.rule_key and \
+                self._attrs_seq <= (cached.attrs_seq or 0):
+            return True
+        if not revalidate:
+            return False
+        # The sequence this check sees: a matcher or rule callback that sets
+        # an attribute meanwhile advances it, and that newer state must not
+        # be recorded as checked.
+        checked_seq = self._attrs_seq
+        rule_variant, _ = self._resolve_rule(
+            data, unit_type=serving.unit_type)
+        if rule_variant != cached.rule_variant:
+            return False
+        if not cached.rule_override and data.audience is not None and \
+                len(data.audience) > 0:
+            match = self.audience_matcher.evaluate(
+                data.audience, self._build_audience_attributes())
+            mismatch = not match.result if match is not None else False
+            if mismatch != cached.audience_mismatch:
+                return False
+        cached.rule_key = rule_key
+        cached.attrs_seq = checked_seq
+        return True
+
+    def _resolve_switchback_serving(self, experiment, now):
+        # The Collector's ContextAPI.switchbackServing at `now`, resolved
+        # whether or not the schedule can be drawn now, so rules and full-on
+        # still see the serving unit. Caller holds the context write lock.
+        switchback = experiment.switchback
+        if switchback.sources is None:
+            serving = switchback_serving.legacy(experiment.data.unitType,
+                                                self.units)
+        else:
+            types, paths = switchback.sources
+
+            def read(path):
+                attribute = self._latest_attribute(path.root_key(), now)
+                if attribute is None:
+                    return None
+                return path.resolve_attribute(attribute.value)
+
+            serving = switchback_serving.resolve(
+                types, paths, switchback.allowed, self.units, read)
+        serving.read_at = now
+        return serving
+
+    def _latest_attribute(self, name, now):
+        # The attribute the Collector records with an exposure at `now`:
+        # among attributes set at or before now whose trimmed name matches,
+        # the greatest setAt wins and a tie goes to the one set last.
+        selected = None
+        for attribute in self.attributes:
+            set_at = attribute.setAt
+            if isinstance(attribute.name, str) and \
+                    attribute.name.strip(_JAVA_TRIM) == name and \
+                    isinstance(set_at, (int, float)) and set_at <= now and \
+                    (selected is None or set_at >= selected.setAt):
+                selected = attribute
+        return selected
+
+    @staticmethod
+    def _switchback_fallback_unit_type(experiment):
+        # The unit type a switchback without a serving unit is recorded
+        # under (an override is still exposed): the first linked type of a
+        # readable cluster map, otherwise the declared unitType.
+        sources = experiment.switchback.sources
+        return sources[0][0] if sources is not None \
+            else experiment.data.unitType
+
+    def _prune_switchback_names(self):
+        # Once a former switchback's slots are dropped its reads go back to
+        # the unit path. Recomputed under the data lock from the installed
+        # data, so a concurrent set_data cannot lose a new switchback.
+        try:
+            self.data_lock.acquire_write()
+            self._switchback_names = frozenset(
+                [name for name, experiment in self.index.items()
+                 if experiment.switchback is not None] +
+                list(self._switchback_epochs))
+        finally:
+            self.data_lock.release_write()
+
+    def _drop_switchback_epoch(self, experiment_name):
+        # Drops every slot of the epoch, the bare-name slot included. Caller
+        # holds the context write lock.
+        epoch = self._switchback_epochs.pop(experiment_name, None)
+        if epoch is not None:
+            for period in epoch.periods:
+                self.assignment_cache.pop(
+                    _switchback_slot_key(experiment_name, period), None)
+            self.assignment_cache.pop(experiment_name, None)
+
+    def _retain_switchback_period(self, experiment_name, switchback, period):
+        # At most _SWITCHBACK_RETAINED_PERIODS period slots are kept; the
+        # lowest index other than `period` is evicted, so the slot just
+        # installed always survives. Re-entering an evicted period (a clock
+        # rewind) resolves and exposes it once more.
+        epoch = self._switchback_epochs.get(experiment_name)
+        if epoch is None:
+            epoch = _SwitchbackEpoch(switchback.generation)
+            if self._switchback_epochs is _NO_SWITCHBACK_EPOCHS:
+                # Under the context write lock, like every epoch write.
+                self._switchback_epochs = {}
+            self._switchback_epochs[experiment_name] = epoch
+            # A refresh during this first resolution rebuilt the names
+            # before the epoch existed; keep the name routed here until its
+            # slots are dropped.
+            try:
+                self.data_lock.acquire_write()
+                self._switchback_names = \
+                    self._switchback_names | {experiment_name}
+            finally:
+                self.data_lock.release_write()
+        if period is None:
+            return
+        epoch.periods.add(period)
+        while len(epoch.periods) > _SWITCHBACK_RETAINED_PERIODS:
+            evicted = min(p for p in epoch.periods if p != period)
+            epoch.periods.discard(evicted)
+            self.assignment_cache.pop(
+                _switchback_slot_key(experiment_name, evicted), None)
+
     def check_ready(self, expect_not_closed: bool):
         if not self.is_ready():
             raise ContextError('ABSmartly Context is not yet ready',
@@ -1693,21 +2855,24 @@ class Context:
             self.data_lock.release_read()
 
     def _get_resolution_state(self, experiment_name: str):
+        # The write side, like _get_experiment_state.
         try:
-            self.data_lock.acquire_read()
+            self.data_lock.acquire_write()
             return self.index.get(experiment_name, None), self.failed, \
                 self._holdouts_by_id
         finally:
-            self.data_lock.release_read()
+            self.data_lock.release_write()
 
     def _get_experiment_state(self, experiment_name: str):
         # The experiment and the failed flag, read together so an assignment
-        # knows whether it was computed against failed data.
+        # knows whether it was computed against failed data. The write side,
+        # like Concurrency.get_rw: this lock's read side costs more for a
+        # single short section, and every warm read passes here.
         try:
-            self.data_lock.acquire_read()
+            self.data_lock.acquire_write()
             return self.index.get(experiment_name, None), self.failed
         finally:
-            self.data_lock.release_read()
+            self.data_lock.release_write()
 
     def get_experiments(self):
         self.check_ready(False)
@@ -1890,6 +3055,15 @@ class Context:
         finally:
             self.event_lock.release_write()
 
+    def _expose_at(self, assignment: Assignment, resolved_at):
+        # A switchback is exposed at the read that resolved it (every caller
+        # passes that reading); everything else goes through
+        # _expose(assignment), which subclasses may override with its
+        # one-argument signature.
+        if _switchback_slot(assignment) is not None:
+            return self._expose_switchback(assignment, resolved_at)
+        return self._expose(assignment)
+
     def _expose(self, assignment: Assignment, offer_holdouts: bool = True,
                 holdouts_first: bool = False):
         """Expose an assignment; False when set_unit retired it first.
@@ -1981,6 +3155,77 @@ class Context:
             self.log_event(EventType.EXPOSURE, exposure)
         if accepted:
             self.set_timeout()
+
+    def _expose_switchback(self, assignment: Assignment, resolved_at):
+        source = _source(assignment)
+        if source.switchback_silent:
+            # No linked unit, an ineligible cluster, or no draw: the Collector
+            # records nothing, so nothing is queued.
+            try:
+                self.event_lock.acquire_write()
+                self.check_not_closed()
+                if source.retired:
+                    return False
+                assignment.exposed.compare_and_set(False, True)
+                return True
+            finally:
+                self.event_lock.release_write()
+        linked = self._linked_units(source)
+        exposed_at = self._switchback_exposed_at(
+            source, resolved_at if resolved_at is not None
+            else self.clock.millis())
+        if getattr(self.queue_exposure, "__func__", None) is not \
+                Context.queue_exposure:
+            # Like _expose_through_hook: an override is never handed a slot
+            # set_unit already retired, and is judged by the slot's state,
+            # not its return value. A hook that declines (returns False
+            # without queuing) leaves the served value alone, and one that
+            # queued the view and then returned False is not retried.
+            try:
+                self.event_lock.acquire_write()
+                if source.retired:
+                    return False
+            finally:
+                self.event_lock.release_write()
+            view = copy.copy(assignment)
+            view.exposedAt = exposed_at
+            # Only the active hook invocation may forward its original
+            # view at the time this read attributed. Keep the record off
+            # the customer object and restore it after nested hooks.
+            read = self._switchback_read
+            if read is _NO_SWITCHBACK_READ:
+                read = self._make_switchback_read()
+            previous = getattr(read, "forwarded", None)
+            read.forwarded = (view, source, exposed_at, linked)
+            try:
+                self.queue_exposure(view)
+            finally:
+                read.forwarded = previous
+            return assignment.exposed.value or not source.retired
+        return self._queue_exposure_at(assignment, exposed_at) is not False
+
+    def _switchback_exposed_at(self, assignment, now):
+        # The Collector re-resolves the cluster from the published attributes
+        # at exposedAt. The slot read its cluster once (possibly at an
+        # earlier peek in the same period); if the attributes now select
+        # another one, stamp the exposure at that read instead, which lies in
+        # the same period and reconstructs the cluster behind the variant.
+        serving = assignment.switchback_serving
+        read_at = getattr(serving, "read_at", None)
+        if read_at is None or read_at == now:
+            return now
+        try:
+            self.context_lock.acquire_write()
+            experiment = self.get_experiment(assignment.name)
+            if experiment is None or experiment.switchback is None:
+                return now
+            current = self._resolve_switchback_serving(experiment, now)
+        finally:
+            self.context_lock.release_write()
+        if (current.status, current.unit_type, current.cluster_key) == \
+                (serving.status, serving.unit_type, serving.cluster_key):
+            return now
+        return read_at
 
     def _expose_through_hook(self, assignment: Assignment,
                              offer_holdouts: bool = True):
@@ -2165,15 +3410,99 @@ class Context:
         self.exposures.append(exposure)
         return exposure
 
+    def _accept_switchback_exposure(self, assignment, exposed_at):
+        source = _source(assignment)
+        if source.retired:
+            return False
+        if source.switchback_silent or self._non_finite(exposed_at):
+            return None
+        # A manual queue call may happen long after get_assignment, whose
+        # timestamp isn't written onto the shared slot. Reject times that
+        # would report the variant under a different period.
+        if source._schedule is not None and \
+                source._schedule.period(exposed_at) != source._period:
+            return None
+        return self._accept_exposure(assignment, assignment.name, exposed_at)
+
     def queue_exposure(self, assignment: Assignment):
+        if (type(assignment) is not Assignment or
+                assignment.switchback_slot is not None) and \
+                _switchback_slot(assignment) is not None:
+            return self._queue_switchback_exposure(assignment)
         try:
             self.event_lock.acquire_write()
-            # Only mark the assignment exposed once the queue accepts the
-            # exposure: a context that started closing rejects it instead.
             self.check_not_closed()
             exposure = self._accept_exposure(
                 assignment, assignment.name,
                 assignment.exposedAt or self.clock.millis())
+        finally:
+            self.event_lock.release_write()
+
+        if not exposure:
+            return exposure
+        self.log_event(EventType.EXPOSURE, exposure)
+        self.set_timeout()
+
+    def _queue_switchback_exposure(self, assignment):
+        # A direct queue_exposure of a switchback slot (or a copy or wrapper
+        # of one). The Collector re-resolves the cluster from the published
+        # attributes at exposedAt, so a time at which they select another
+        # cluster (or none) is rejected without consuming the slot. Checked
+        # before event_lock: set_unit takes context_lock and then event_lock.
+        self.check_not_closed()
+        exposed_at = assignment.exposedAt
+        if exposed_at is None:
+            exposed_at = self.clock.millis()
+        source = _source(assignment)
+        issued = getattr(self._switchback_read, "forwarded", None)
+        forwarded = issued is not None and issued[0] is assignment and \
+            issued[1] is source and issued[2] == exposed_at and \
+            issued[3] == self._linked_units(source)
+        if not source.retired and not source.switchback_silent and \
+                not self._non_finite(exposed_at) and \
+                not forwarded and \
+                not self._serves_at(source, exposed_at):
+            return None
+        return self._queue_exposure_at(assignment, exposed_at)
+
+    def _linked_units(self, slot):
+        # The slot's linked unit types that are set: only these can change
+        # the cluster an exposure is attributed to. On the legacy path (no
+        # readable cluster map) that is the declared unitType, which the
+        # legacy serving reads.
+        linked = slot._linked_types
+        if linked is None:
+            return None
+        return frozenset(unit_type for unit_type in linked
+                         if unit_type in self.units)
+
+    def _serves_at(self, slot, exposed_at):
+        # Whether the attributes at exposed_at resolve the cluster the slot
+        # was served under.
+        serving = slot.switchback_serving
+        if serving is None:
+            return True
+        try:
+            self.context_lock.acquire_write()
+            experiment = self.get_experiment(slot.name)
+            if experiment is None or experiment.switchback is None or \
+                    experiment.switchback.generation != \
+                    slot.switchback_generation:
+                # Removed, now a unit experiment, or a new schedule (a
+                # refresh changed the grid, iteration or cluster map).
+                return False
+            current = self._resolve_switchback_serving(experiment,
+                                                       exposed_at)
+        finally:
+            self.context_lock.release_write()
+        return (current.status, current.unit_type, current.cluster_key) == \
+            (serving.status, serving.unit_type, serving.cluster_key)
+
+    def _queue_exposure_at(self, assignment: Assignment, exposed_at):
+        try:
+            self.event_lock.acquire_write()
+            self.check_not_closed()
+            exposure = self._accept_switchback_exposure(assignment, exposed_at)
         finally:
             self.event_lock.release_write()
 

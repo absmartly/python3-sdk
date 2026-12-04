@@ -5698,6 +5698,49 @@ class Review9f5cf96Test(SwitchbackTestCase):
                 context.get_treatment("exp_unit")
                 self.assertEqual([("exp_unit", None)], context.calls)
 
+    def test_the_retry_passes_exposed_at_to_a_required_signature(self):
+        # 0.4.0's retry called get_assignment(name, exposed_at=...); an
+        # override whose exposed_at is required, positional or keyword-only,
+        # is still called that way on the scoped retry.
+        class Required(Context):
+            def get_assignment(self, name, exposed_at):
+                self.calls.append((name, exposed_at))
+                if name == "outer":
+                    return super().get_assignment("exp_sb", exposed_at)
+                return super().get_assignment(name, exposed_at)
+
+        class KeywordOnly(Context):
+            def get_assignment(self, name, *, exposed_at):
+                self.calls.append((name, exposed_at))
+                if name == "outer":
+                    return super().get_assignment("exp_sb", exposed_at)
+                return super().get_assignment(name, exposed_at)
+
+        for cls in (Required, KeywordOnly):
+            with self.subTest(cls=cls.__name__):
+                self.clock.now = ANCHOR + 5
+                context = self.subclass_context(
+                    cls, [switchback(), unit_twin(3, "outer")],
+                    units={}, overrides={"exp_sb": 1})
+                context.calls = []
+                queue = context.queue_exposure
+                retired = []
+
+                def hook(assignment, context=context, queue=queue,
+                         retired=retired):
+                    if not retired:
+                        retired.append(1)
+                        context.set_unit(UNIT_TYPE, UID)
+                        return False
+                    return queue(assignment)
+
+                context.queue_exposure = hook
+                self.assertEqual(1, context.get_treatment("outer"))
+                self.assertEqual([("outer", None)] * 2, context.calls)
+                self.assertEqual([("exp_sb", 1, ANCHOR + 5)],
+                                 [(e[1], e[3], e[4]) for e in
+                                  self.published_exposures(context)])
+
     def test_scoping_outlives_the_last_switchback(self):
         # A refresh removed every switchback. An override still reads in its
         # own scope, so a slot it saved in period 0 (looked up outside this

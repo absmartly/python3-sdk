@@ -1043,6 +1043,9 @@ MUTANTS = [
      "            if slot not in parent[2]:\n"
      "                parent[2][slot] = at\n"
      "            parent[3][slot] = scope[3][slot]\n"),
+    ("retry-drops-the-keyword-convention", CONTEXT,
+     "experiment_name, exposed_at, None, treatment=True)\n",
+     "experiment_name, exposed_at, None, treatment=False)\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

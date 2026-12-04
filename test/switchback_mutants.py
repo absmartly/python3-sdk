@@ -1069,6 +1069,15 @@ MUTANTS = [
     ("copy-snapshots-a-slot-outside-the-scope", CONTEXT,
      "            if lookups is not None and self in lookups:\n",
      "            if lookups is not None:\n"),
+    ("first-attempt-keeps-a-stale-slot", CONTEXT,
+     "            if resolved_at is None:\n"
+     "                return self._switchback_treatment(experiment_name,\n"
+     "                                                  exposed_at)\n"
+     "        if not switchback",
+     "            if False:\n"
+     "                return self._switchback_treatment(experiment_name,\n"
+     "                                                  exposed_at)\n"
+     "        if not switchback"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

@@ -5821,6 +5821,40 @@ class Review9f5cf96Test(SwitchbackTestCase):
                 self.assertEqual(EXPECTED_2_ARMS[0],
                                  getattr(context, api)("outer"))
 
+    def test_a_stale_slot_is_resolved_again_at_the_callers_time(self):
+        # The override returns exp_sb's slot (or a copy) fetched by an
+        # earlier read; this read has no lookup for it, so get_treatment
+        # resolves exp_sb again at the caller's explicit time, never at the
+        # clock.
+        import copy
+
+        for shape in ("slot", "copy"):
+            with self.subTest(shape=shape):
+                stash = []
+
+                class Stale(Context):
+                    def get_assignment(self, name, exposed_at=None):
+                        if name == "outer":
+                            self.calls.append(exposed_at)
+                            slot = stash[0]
+                            return copy.copy(slot) if shape == "copy" \
+                                else slot
+                        return super().get_assignment(name, exposed_at)
+
+                self.client.published.clear()
+                self.clock.now = ANCHOR + 5
+                context = self.subclass_context(
+                    Stale, [switchback(), unit_twin(3, "outer")])
+                context.calls = []
+                stash.append(Context.get_assignment(context, "exp_sb"))
+                self.clock.now = ANCHOR + 10
+                self.assertEqual(EXPECTED_2_ARMS[0], context.get_treatment(
+                    "outer", exposed_at=ANCHOR + 7))
+                self.assertEqual([ANCHOR + 7] * 2, context.calls)
+                self.assertEqual([("exp_sb", EXPECTED_2_ARMS[0], ANCHOR + 7)],
+                                 [(e[1], e[3], e[4]) for e in
+                                  self.published_exposures(context)])
+
     @staticmethod
     def retire_first_exposure(context):
         queue = context.queue_exposure

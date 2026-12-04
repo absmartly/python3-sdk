@@ -6002,14 +6002,29 @@ class Review4636365Test(SwitchbackTestCase):
         # The override returns exp_strict looked up with no time; the clock
         # moves on after its first reading. The walk keeps that one reading
         # for every switchback: exp_sb3 wins at +5, the clock read once.
-        class Untimed(Context):
-            def get_assignment(self, name, exposed_at=None):
-                if name == "exp_unit":
-                    return super().get_assignment("exp_strict")
-                return super().get_assignment(name, exposed_at)
+        # The slot is returned as is, as a copy, or stashed by a nested peek
+        # of alias: in each shape its lookup stays untimed.
+        import copy
 
-        for api in ("get_variable_value", "peek_variable_value"):
-            with self.subTest(api=api):
+        for shape, api in ((s, a) for s in ("slot", "copy", "nested")
+                           for a in ("get_variable_value",
+                                     "peek_variable_value")):
+            with self.subTest(shape=shape, api=api):
+                stash = []
+
+                class Untimed(Context):
+                    def get_assignment(self, name, exposed_at=None):
+                        if name == "alias":
+                            stash.append(super().get_assignment("exp_strict"))
+                        if name == "exp_unit":
+                            if shape == "nested":
+                                self.peek_treatment("alias")
+                                return stash[-1]
+                            slot = super().get_assignment("exp_strict")
+                            return copy.copy(slot) \
+                                if shape == "copy" else slot
+                        return super().get_assignment(name, exposed_at)
+
                 self.client.published.clear()
                 self.clock.now = ANCHOR + 5
                 context = self.strict_context(Untimed)

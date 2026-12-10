@@ -6639,6 +6639,66 @@ class Review4264ab3Test(SwitchbackTestCase):
                          [(e[1], e[3], e[4]) for e in
                           self.published_exposures(context)])
 
+    def test_a_later_redirect_stays_on_the_walks_clock(self):
+        # Jervasion's shape: sb.arm's candidates are a strict switchback
+        # that loses (it reads the walk's clock at HOUR-1), an ordinary
+        # alias, and target. The alias override returns target untimed
+        # after the clock moved to HOUR: target is served and exposed at
+        # HOUR-1, also when a refresh makes the walk retry; an explicit
+        # time still governs its own lookup.
+        for pinned, retry, api in (
+                (p, r, a) for p in (None, ANCHOR + HOUR + 1)
+                for r in (False, True)
+                for a in ("get_variable_value", "peek_variable_value")):
+            with self.subTest(pinned=pinned, retry=retry, api=api):
+                class Alias(Context):
+                    def get_assignment(self, name, exposed_at=None):
+                        if name == "alias":
+                            return super().get_assignment(
+                                "target", exposed_at=pinned)
+                        return super().get_assignment(name, exposed_at)
+
+                experiments = [
+                    switchback(1, "strict", audienceStrict=True,
+                               audience=STRICT_GOLD_AUDIENCE),
+                    unit_twin(2, "alias"), switchback(3, "target")]
+                self.client.published.clear()
+                self.clock.now = ANCHOR + HOUR - 1
+                context = self.subclass_context(Alias, experiments)
+                if retry:
+                    queue = context.queue_exposure
+                    hooked = []
+
+                    def hook(assignment, queue=queue, hooked=hooked,
+                             context=context, experiments=experiments):
+                        hooked.append(assignment)
+                        if len(hooked) == 1:
+                            self.refresh_to(context, *experiments)
+                        return queue(assignment)
+
+                    context.queue_exposure = hook
+                readings = []
+                times = iter([ANCHOR + HOUR - 1])
+
+                def millis(times=times, readings=readings):
+                    value = next(times, ANCHOR + HOUR)
+                    readings.append(value)
+                    return value
+
+                self.clock.millis = millis
+                try:
+                    value = getattr(context, api)("sb.arm", -1)
+                finally:
+                    del self.clock.millis
+                at = ANCHOR + HOUR - 1 if pinned is None else pinned
+                arm = EXPECTED_2_ARMS[0 if pinned is None else 1]
+                self.assertEqual(arm, value)
+                self.assertEqual([ANCHOR + HOUR - 1], readings)
+                self.assertEqual(
+                    [] if api.startswith("peek") else [("target", arm, at)],
+                    [(e[1], e[3], e[4]) for e in
+                     self.published_exposures(context)])
+
     def test_a_first_installed_switchback_keeps_its_lookup(self):
         # exp_sb is ordinary when the read starts. The override's first call
         # refreshes it into a switchback, then returns its lookup as the

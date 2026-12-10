@@ -6769,6 +6769,42 @@ class Review4264ab3Test(SwitchbackTestCase):
                     [("exp_sb3", EXPECTED_2_ARMS[0], ANCHOR + 5)],
                     [p for p in published if p[0] == "exp_sb3"])
 
+    def test_a_winning_nested_slot_keeps_its_own_reading(self):
+        # The override makes an untimed side lookup (the walk's reading,
+        # +5), then a public peek of exp_sb3 reads the clock itself (+H+7),
+        # and returns that slot (or a copy), which wins. The winner keeps its
+        # own lookup's reading: exp_sb3's period-1 arm, exposed at +H+7.
+        import copy
+
+        for shape in ("slot", "copy"):
+            with self.subTest(shape=shape):
+                class NestedWinner(Context):
+                    stash = None
+
+                    def get_assignment(self, name, exposed_at=None):
+                        if name == "exp_unit":
+                            super().get_assignment("exp_sb")
+                            self.peek_treatment("exp_sb3")
+                            return copy.copy(self.stash) \
+                                if shape == "copy" else self.stash
+                        assignment = super().get_assignment(name, exposed_at)
+                        if name == "exp_sb3":
+                            self.stash = assignment
+                        return assignment
+
+                experiments = [unit_twin(1, "exp_unit"), switchback(2),
+                               switchback(3, "exp_sb3")]
+                experiments[1]["variants"] = [
+                    {"name": "A", "config": None},
+                    {"name": "B", "config": None}]
+                value, _, published = self.walk_readings(
+                    NestedWinner, experiments, "get_variable_value",
+                    "sb.arm", -1)
+                self.assertEqual(EXPECTED_2_ARMS[1], value)
+                self.assertEqual(
+                    [("exp_sb3", EXPECTED_2_ARMS[1], ANCHOR + HOUR + 7)],
+                    published)
+
     def test_a_first_install_read_ignores_an_explicit_relookup(self):
         # The override's first call installs exp_sb, takes its slot, then
         # looks exp_sb up again at an explicit +H+9 and returns the first

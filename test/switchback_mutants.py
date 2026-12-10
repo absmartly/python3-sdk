@@ -1131,6 +1131,13 @@ MUTANTS = [
      "                        if now is None:\n"
      "                            now = handed\n",
      "                        now = candidate_at = handed\n"),
+    ("handed-candidate-at-walk", CONTEXT,
+     "                        candidate_at = handed\n"
+     "                        if now is None:\n"
+     "                            now = handed\n",
+     "                        if now is None:\n"
+     "                            now = handed\n"
+     "                        candidate_at = now\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

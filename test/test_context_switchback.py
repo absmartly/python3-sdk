@@ -1538,7 +1538,10 @@ class SwitchbackConcurrencyTest(SwitchbackTestCase):
                     installed.append(worker)
                 return frozenset(names) | other
 
-        context._switchback_names = Names(context._switchback_names)
+        # Unrouted, as after a refresh during its first resolution: the unit
+        # path hands it off, and its first epoch adds the name.
+        context._switchback_names = Names(
+            context._switchback_names - {"exp_sb"})
         self.clock.now = ANCHOR + 5
         context.get_treatment("exp_sb")
         installed[1].join(10)
@@ -6211,9 +6214,10 @@ class Review4636365Test(SwitchbackTestCase):
         # The override returns exp_strict looked up with no time; the clock
         # moves on after its first reading. The walk keeps that one reading
         # for every switchback: exp_sb3 wins at +5, the clock read once.
-        # The slot is returned as is, as a copy, or stashed (as the slot or a
-        # copy) by a nested peek of alias: in each shape its lookup stays
-        # untimed, so the walk keeps that reading. In "own-first"
+        # The slot is returned as is or as a copy. Stashed (as the slot or a
+        # copy) by a nested peek of alias, it is that read's lookup, not the
+        # walk's: the loser keeps it and the walk reads the clock for exp_sb3
+        # (+HOUR+7, period 1), as the walk had not read it. In "own-first"
         # the override's own untimed lookup is followed by a nested peek
         # that looks the same slot up at an explicit +7, which must not
         # make the outer lookup explicit.
@@ -6263,10 +6267,16 @@ class Review4636365Test(SwitchbackTestCase):
                     value = getattr(context, api)("sb.arm", -1)
                 finally:
                     del self.clock.millis
-                self.assertEqual(EXPECTED_2_ARMS[0], value)
-                self.assertEqual([ANCHOR + 5], readings)
+                # A losing slot a nested peek looked up keeps that read's
+                # time: the walk reads the clock itself for exp_sb3.
+                nested = shape in ("nested", "nested-copy")
+                at = ANCHOR + HOUR + 7 if nested else ANCHOR + 5
+                arm = EXPECTED_2_ARMS[1 if nested else 0]
+                self.assertEqual(arm, value)
+                self.assertEqual([ANCHOR + 5, at] if nested
+                                 else [ANCHOR + 5], readings)
                 expected = [] if api.startswith("peek") else \
-                    [("exp_sb3", EXPECTED_2_ARMS[0], ANCHOR + 5)]
+                    [("exp_sb3", arm, at)]
                 self.assertEqual(expected,
                                  [(e[1], e[3], e[4]) for e in
                                   self.published_exposures(context)])
@@ -6349,10 +6359,16 @@ class Review4636365Test(SwitchbackTestCase):
                     value = getattr(context, api)("sb.arm", -1)
                 finally:
                     del self.clock.millis
-                self.assertEqual(EXPECTED_2_ARMS[0], value)
-                self.assertEqual([ANCHOR + 5], readings)
+                # A losing slot a nested peek looked up keeps that read's
+                # time: the walk reads the clock itself for exp_sb3.
+                nested = shape in ("nested", "nested-copy")
+                at = ANCHOR + HOUR + 7 if nested else ANCHOR + 5
+                arm = EXPECTED_2_ARMS[1 if nested else 0]
+                self.assertEqual(arm, value)
+                self.assertEqual([ANCHOR + 5, at] if nested
+                                 else [ANCHOR + 5], readings)
                 expected = [] if api.startswith("peek") else \
-                    [("exp_sb3", EXPECTED_2_ARMS[0], ANCHOR + 5)]
+                    [("exp_sb3", arm, at)]
                 self.assertEqual(expected,
                                  [(e[1], e[3], e[4]) for e in
                                   self.published_exposures(context)])
@@ -6455,33 +6471,17 @@ class Review4264ab3Test(SwitchbackTestCase):
                     return super().get_assignment("exp_sb3")
                 return super().get_assignment(name, exposed_at)
 
+        experiments = [unit_twin(1, "exp_unit"), switchback(2),
+                       switchback(3, "exp_sb3")]
         for api in ("get_variable_value", "peek_variable_value"):
             with self.subTest(api=api):
-                self.client.published.clear()
-                self.clock.now = ANCHOR + 5
-                context = self.subclass_context(TwoLookups, [
-                    unit_twin(1, "exp_unit"), switchback(2),
-                    switchback(3, "exp_sb3")])
-                readings = []
-                times = iter([ANCHOR + 5])
-
-                def millis(times=times, readings=readings):
-                    value = next(times, ANCHOR + HOUR + 7)
-                    readings.append(value)
-                    return value
-
-                self.clock.millis = millis
-                try:
-                    value = getattr(context, api)("sb.arm", -1)
-                finally:
-                    del self.clock.millis
+                value, readings, published = self.walk_readings(
+                    TwoLookups, experiments, api, "sb.arm", -1)
                 self.assertEqual(EXPECTED_2_ARMS[0], value)
                 self.assertEqual([ANCHOR + 5], readings)
                 expected = [] if api.startswith("peek") else \
                     [("exp_sb3", EXPECTED_2_ARMS[0], ANCHOR + 5)]
-                self.assertEqual(expected,
-                                 [(e[1], e[3], e[4]) for e in
-                                  self.published_exposures(context)])
+                self.assertEqual(expected, published)
 
     def walk_readings(self, cls, experiments, api, *args):
         # Reads the clock at +5 first and at +H+7 after it; returns the
@@ -6806,10 +6806,12 @@ class Review4264ab3Test(SwitchbackTestCase):
                     published)
 
     def test_a_first_install_read_ignores_an_explicit_relookup(self):
-        # The override's first call installs exp_sb, takes its slot, then
-        # looks exp_sb up again at an explicit +H+9 and returns the first
-        # slot. That relookup is another slot of the same experiment, so the
-        # returned one is resolved again and exposed exactly once.
+        # The override's first call installs exp_sb, takes its slot (+5),
+        # then looks exp_sb up again at an explicit +2H+9 and returns the
+        # first slot. Without a scope, the relookup's other slot replaced
+        # the handoff, so the returned one is resolved again at the clock's
+        # next reading (+H+7, period 1) and exposed exactly once, never at
+        # the discarded time (period 2 would serve arm 0).
         test = self
 
         class Relookup(Context):
@@ -6821,14 +6823,17 @@ class Review4264ab3Test(SwitchbackTestCase):
                     if self.calls == 1:
                         test.refresh_to(self, switchback())
                     slot = super().get_assignment(name, exposed_at)
-                    super().get_assignment(name,
-                                           exposed_at=ANCHOR + HOUR + 9)
+                    super().get_assignment(
+                        name, exposed_at=ANCHOR + 2 * HOUR + 9)
                     return slot
                 return super().get_assignment(name, exposed_at)
 
-        value, _, published = self.walk_readings(
+        value, readings, published = self.walk_readings(
             Relookup, [unit_twin(1, "exp_sb")], "get_treatment", "exp_sb")
-        self.assertEqual([("exp_sb", value)], [p[:2] for p in published])
+        self.assertEqual(EXPECTED_2_ARMS[1], value)
+        self.assertEqual([ANCHOR + 5, ANCHOR + HOUR + 7], readings)
+        self.assertEqual([("exp_sb", EXPECTED_2_ARMS[1], ANCHOR + HOUR + 7)],
+                         published)
 
     def test_a_later_walk_reads_the_clock_afresh(self):
         # The first walk's override makes an untimed side lookup (+5); the
@@ -6983,6 +6988,47 @@ class Review4264ab3Test(SwitchbackTestCase):
                     [("exp_sb", EXPECTED_2_ARMS[0], ANCHOR + HOUR - 1)],
                     [(e[1], e[3], e[4]) for e in
                      self.published_exposures(context)])
+
+    def test_a_first_installed_copy_keeps_its_own_lookup(self):
+        # The override copies exp_sb looked up at +7, looks the same slot up
+        # again at +9 and returns the copy, the slot or a wrapper of it. A
+        # native copy keeps its own lookup (+7); the slot and a wrapper use
+        # the slot's latest (+9). Each is exposed once, with one override
+        # call, whether exp_sb was a switchback before the read or the
+        # override's first call installed it.
+        import copy
+        from types import SimpleNamespace
+
+        shapes = {"slot": lambda slot: slot, "copy": copy.copy,
+                  "wrapper": lambda slot: SimpleNamespace(**vars(slot))}
+        for installs in (False, True):
+            for shape, wrap in shapes.items():
+                with self.subTest(installs=installs, shape=shape):
+                    test = self
+                    calls = []
+
+                    class Relookup(Context):
+                        def get_assignment(self, name, exposed_at=None):
+                            if name == "exp_sb":
+                                calls.append(name)
+                                if installs and len(calls) == 1:
+                                    test.refresh_to(self, switchback())
+                                kept = wrap(super().get_assignment(
+                                    name, exposed_at=ANCHOR + 7))
+                                super().get_assignment(
+                                    name, exposed_at=ANCHOR + 9)
+                                return kept
+                            return super().get_assignment(name, exposed_at)
+
+                    value, _, published = self.walk_readings(
+                        Relookup, [unit_twin(1, "exp_sb") if installs
+                                   else switchback()],
+                        "get_treatment", "exp_sb")
+                    at = ANCHOR + (7 if shape == "copy" else 9)
+                    self.assertEqual(EXPECTED_2_ARMS[0], value)
+                    self.assertEqual(1, len(calls))
+                    self.assertEqual([("exp_sb", EXPECTED_2_ARMS[0], at)],
+                                     published)
 
 
 if __name__ == "__main__":

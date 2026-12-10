@@ -5055,13 +5055,14 @@ class ReviewE041aedTest(SwitchbackTestCase):
 
 
 class Review2a819b9Test(SwitchbackTestCase):
-    def legacy_forwarding_context(self, add_unit, replace_definition=False):
+    def legacy_forwarding_context(self, add_unit, replace_definition=False,
+                                  *, peek=True):
         # Legacy path (no cluster map), no store_id, an override to arm 1.
-        # The hook sets the override to 0, peeks (replacing the cached
-        # slot, so set_unit cannot retire the original), adds a unit,
-        # optionally refreshes exp_sb to a unit definition (so only the
-        # active hook record can let the view through) and forwards the
-        # original view unchanged.
+        # The hook sets the override to 0, peeks unless peek=False
+        # (replacing the cached slot, so set_unit cannot retire the
+        # original), adds a unit, optionally refreshes exp_sb to a unit
+        # definition (so only the active hook record can let the view
+        # through) and forwards the original view unchanged.
         from sdk.context import Context
         test = self
 
@@ -5070,7 +5071,8 @@ class Review2a819b9Test(SwitchbackTestCase):
                 if getattr(assignment, "switchback", False) and \
                         self.get_override("exp_sb") == 1:
                     self.set_override("exp_sb", 0)
-                    self.peek_treatment("exp_sb")
+                    if peek:
+                        self.peek_treatment("exp_sb")
                     self.set_unit(*add_unit)
                     if replace_definition:
                         test.refresh_to(self, unit_twin(1, "exp_sb"))
@@ -5111,26 +5113,13 @@ class Review2a819b9Test(SwitchbackTestCase):
         # unit was set, is not retired by a unit it does not link, so the
         # forwarded exposure and the served arm stay 1. Adding the
         # declared unitType still retires it.
-        from sdk.context import Context
-
         for unit, expected in ((("visitor_id", "v1"), 1),
                                ((UNIT_TYPE, UID), 0)):
             for api, args in (("get_treatment", ("exp_sb",)),
                               ("get_variable_value", ("sb.arm", -1))):
                 with self.subTest(unit=unit[0], api=api):
-                    class Forwarding(Context):
-                        def queue_exposure(self, assignment, unit=unit):
-                            if getattr(assignment, "switchback", False) \
-                                    and self.get_override("exp_sb") == 1:
-                                self.set_override("exp_sb", 0)
-                                self.set_unit(*unit)
-                            return super().queue_exposure(assignment)
-
                     self.client.published.clear()
-                    self.clock.now = ANCHOR + 5
-                    context = self.subclass_context(
-                        Forwarding, [switchback(switchbackClusters=None)],
-                        units={}, overrides={"exp_sb": 1})
+                    context = self.legacy_forwarding_context(unit, peek=False)
                     self.assertEqual(expected, getattr(context, api)(*args))
                     self.assertEqual([("exp_sb", expected, ANCHOR + 5)],
                                      [(e[1], e[3], e[4]) for e in
@@ -5813,6 +5802,7 @@ class Review9f5cf96Test(SwitchbackTestCase):
         for api in ("peek_treatment", "get_treatment"):
             with self.subTest(api=api):
                 stash.clear()
+                self.client.published.clear()
                 self.clock.now = ANCHOR + 5
                 context = self.subclass_context(
                     Stale, [switchback(), switchback(2, "exp_sb2"),
@@ -5820,6 +5810,13 @@ class Review9f5cf96Test(SwitchbackTestCase):
                 context.peek_treatment("early")
                 self.assertEqual(EXPECTED_2_ARMS[0],
                                  getattr(context, api)("outer"))
+                # The copy served is exp_sb's, not exp_sb2's (the slot this
+                # read looked up, which serves the same arm).
+                expected = [] if api == "peek_treatment" else \
+                    [(1, "exp_sb", EXPECTED_2_ARMS[0], ANCHOR + 5)]
+                self.assertEqual(expected,
+                                 [(e[0], e[1], e[3], e[4]) for e in
+                                  self.published_exposures(context)])
 
     def test_a_stale_slot_is_resolved_again_at_the_callers_time(self):
         # The override returns exp_sb's slot (or a copy) fetched by an
@@ -6356,6 +6353,146 @@ class Review4636365Test(SwitchbackTestCase):
         self.assertEqual([("exp_sb", EXPECTED_2_ARMS[1], ANCHOR + HOUR + 9)],
                          [(e[1], e[3], e[4]) for e in
                           self.published_exposures(context)])
+
+
+class Review4264ab3Test(SwitchbackTestCase):
+    def test_a_walk_redirect_inherits_the_walks_reading(self):
+        # exp_strict (id 1) is a strict-mismatch switchback the walk visits
+        # first, which reads the clock at +5. exp_unit's override then
+        # redirects untimed to exp_sb3 after the clock moved to the next
+        # period. As in Java and JS the walk reads the clock once: exp_sb3
+        # is served and exposed at +5, never in the later period. Only an
+        # explicit time the override passes chooses its own.
+        import copy
+        from types import SimpleNamespace
+
+        shapes = {"slot": lambda slot: slot, "copy": copy.copy,
+                  "wrapper": lambda slot: SimpleNamespace(**vars(slot))}
+        for (shape, wrap), api, pinned in (
+                (s, a, p) for s in shapes.items()
+                for a in ("get_variable_value", "peek_variable_value")
+                for p in (None, ANCHOR + HOUR + 9)):
+            with self.subTest(shape=shape, api=api, pinned=pinned):
+                class Redirect(Context):
+                    def get_assignment(self, name, exposed_at=None):
+                        if name == "exp_unit":
+                            return wrap(super().get_assignment(
+                                "exp_sb3", exposed_at=pinned))
+                        return super().get_assignment(name, exposed_at)
+
+                self.client.published.clear()
+                self.clock.now = ANCHOR + 5
+                context = self.subclass_context(Redirect, [
+                    switchback(1, "exp_strict", audienceStrict=True,
+                               audience=STRICT_GOLD_AUDIENCE),
+                    unit_twin(2, "exp_unit"), switchback(3, "exp_sb3")])
+                readings = []
+                times = iter([ANCHOR + 5])
+
+                def millis(times=times, readings=readings):
+                    value = next(times, ANCHOR + HOUR + 7)
+                    readings.append(value)
+                    return value
+
+                self.clock.millis = millis
+                try:
+                    value = getattr(context, api)("sb.arm", -1)
+                finally:
+                    del self.clock.millis
+                at = ANCHOR + 5 if pinned is None else pinned
+                arm = EXPECTED_2_ARMS[0 if pinned is None else 1]
+                self.assertEqual(arm, value)
+                self.assertEqual([ANCHOR + 5], readings)
+                expected = [] if api.startswith("peek") else \
+                    [("exp_sb3", arm, at)]
+                self.assertEqual(expected,
+                                 [(e[1], e[3], e[4]) for e in
+                                  self.published_exposures(context)])
+
+    def test_a_walk_override_reads_the_clock_once_for_its_lookups(self):
+        # exp_unit, the walk's first candidate, has an override that looks
+        # exp_sb up untimed (the walk's first clock reading, at +5), then
+        # returns exp_sb3 looked up untimed after the clock moved to the
+        # next period. Both lookups share the walk's one reading.
+        class TwoLookups(Context):
+            def get_assignment(self, name, exposed_at=None):
+                if name == "exp_unit":
+                    super().get_assignment("exp_sb")
+                    return super().get_assignment("exp_sb3")
+                return super().get_assignment(name, exposed_at)
+
+        for api in ("get_variable_value", "peek_variable_value"):
+            with self.subTest(api=api):
+                self.client.published.clear()
+                self.clock.now = ANCHOR + 5
+                context = self.subclass_context(TwoLookups, [
+                    unit_twin(1, "exp_unit"), switchback(2),
+                    switchback(3, "exp_sb3")])
+                readings = []
+                times = iter([ANCHOR + 5])
+
+                def millis(times=times, readings=readings):
+                    value = next(times, ANCHOR + HOUR + 7)
+                    readings.append(value)
+                    return value
+
+                self.clock.millis = millis
+                try:
+                    value = getattr(context, api)("sb.arm", -1)
+                finally:
+                    del self.clock.millis
+                self.assertEqual(EXPECTED_2_ARMS[0], value)
+                self.assertEqual([ANCHOR + 5], readings)
+                expected = [] if api.startswith("peek") else \
+                    [("exp_sb3", EXPECTED_2_ARMS[0], ANCHOR + 5)]
+                self.assertEqual(expected,
+                                 [(e[1], e[3], e[4]) for e in
+                                  self.published_exposures(context)])
+
+    def test_a_first_installed_switchback_keeps_its_lookup(self):
+        # exp_sb is ordinary when the read starts. The override's first call
+        # refreshes it into a switchback, then returns its lookup as the
+        # slot, a copy or a wrapper, just before a period boundary. Every
+        # shape keeps that first valid result: one override call, period
+        # 0's arm, exposed at the lookup's time.
+        import copy
+        from types import SimpleNamespace
+
+        shapes = {"slot": lambda slot: slot, "copy": copy.copy,
+                  "wrapper": lambda slot: SimpleNamespace(**vars(slot))}
+        for shape, wrap in shapes.items():
+            with self.subTest(shape=shape):
+                test = self
+
+                class Installs(Context):
+                    calls = 0
+
+                    def get_assignment(self, name, exposed_at=None):
+                        if name == "exp_sb":
+                            self.calls += 1
+                            if self.calls == 1:
+                                test.refresh_to(self, switchback())
+                            return wrap(super().get_assignment(
+                                name, exposed_at))
+                        return super().get_assignment(name, exposed_at)
+
+                self.client.published.clear()
+                self.clock.now = ANCHOR + HOUR - 1
+                context = self.subclass_context(
+                    Installs, [unit_twin(1, "exp_sb")])
+                times = iter([ANCHOR + HOUR - 1])
+                self.clock.millis = lambda times=times: next(
+                    times, ANCHOR + HOUR)
+                try:
+                    variant = context.get_treatment("exp_sb")
+                finally:
+                    del self.clock.millis
+                self.assertEqual(EXPECTED_2_ARMS[0], variant)
+                self.assertEqual(1, context.calls)
+                self.assertEqual(
+                    [("exp_sb", EXPECTED_2_ARMS[0], ANCHOR + HOUR - 1)],
+                    [(e[1], e[3], e[4]) for e in
+                     self.published_exposures(context)])
 
 
 if __name__ == "__main__":

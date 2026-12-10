@@ -616,8 +616,8 @@ MUTANTS = [
      '        if getattr(self.get_assignment, "__func__", None) is not \\\n                Context.get_assignment:\n            return self._override_assignment_at',
      '        if False:\n            return self._override_assignment_at'),
     ('override-scope-not-used', CONTEXT,
-     "                exposed_at is None and now is None:\n            # The override passed no time: the outer read's reading holds.\n            # An explicit exposed_at it passed to super() chooses instead.\n            now = scope[1]\n",
-     '                exposed_at is None and now is None:\n            pass\n'),
+     "            # override passed to super() chooses instead.\n            now = scope[1]\n",
+     '            # override passed to super() chooses instead.\n            pass\n'),
     ('treatment-retires-without-retry', CONTEXT,
      '        for _ in range(_MAX_EXPOSURE_ATTEMPTS):\n            now = exposed_at',
      '        for _ in range(1):\n            now = exposed_at'),
@@ -700,9 +700,8 @@ MUTANTS = [
      "        if not isinstance(publish_event, PublishEvent):\n",
      "        if False:\n"),
     ("override-explicit-time-ignored", CONTEXT,
-     "        if scope is not None and scope[0] == experiment_name and \\\n"
-     "                exposed_at is None and now is None:\n",
-     "        if scope is not None and scope[0] == experiment_name:\n"),
+     "        if scope is not None and exposed_at is None and now is None and \\\n",
+     "        if scope is not None and now is None and \\\n"),
     ("treatment-exposes-at-outer-reading", CONTEXT,
      "            resolved_at = self._resolved_time(assignment, now)\n",
      "            resolved_at = now\n"),
@@ -962,10 +961,8 @@ MUTANTS = [
      "                                              or exposed_at is not None):\n"
      "                        # Keyed by the slot,"),
     ("untimed-redirect-inherits-the-read-time", CONTEXT,
-     "        if scope is not None and scope[0] == experiment_name and \\\n"
-     "                exposed_at is None and now is None:\n",
-     "        if scope is not None and \\\n"
-     "                exposed_at is None and now is None:\n"),
+     "                (scope[0] == experiment_name or scope[5]):\n",
+     "                True:\n"),
     ('treatment-override-unscoped', CONTEXT,
      '        scoped = self._had_switchbacks and (\n            type(self) is not Context and\n            type(self).get_assignment is not Context.get_assignment or\n            "get_assignment" in self.__dict__ and self._scoped_override())\n        if scoped:\n            # _scoped_lookup, inlined',
      '        scoped = False\n        if scoped:\n            # _scoped_lookup, inlined'),
@@ -1054,8 +1051,9 @@ MUTANTS = [
      "                if scoped:\n"
      "                    assignment, scoped_at, scoped_explicit = \\\n"),
     ("walk-calls-a-unit-candidate-with-the-keyword", CONTEXT,
-     "                        self._scoped_lookup(name, None, None)\n",
-     "                        self._scoped_lookup(name, None, None, treatment=True)\n"),
+     "                        self._scoped_lookup(name, None, None, walk=True)\n",
+     "                        self._scoped_lookup(name, None, None, treatment=True,\n"
+     "                                            walk=True)\n"),
     ("unscoped-retry-passes-exposed-at-positionally", CONTEXT,
      "                    assignment = self.get_assignment(experiment_name,\n"
      "                                                     exposed_at=exposed_at)\n"
@@ -1085,6 +1083,15 @@ MUTANTS = [
      "                # set_unit retired the winner in between: walk it again.\n"
      "                return self._variable_value(key, default_value, expose,\n"
      "                                            attempt + 1, offered, None)\n"),
+    ("walk-redirect-reads-the-clock", CONTEXT,
+     "                (scope[0] == experiment_name or scope[5]):\n",
+     "                scope[0] == experiment_name:\n"),
+    ("walk-first-reading-not-shared", CONTEXT,
+     "                        scope[1] = now\n",
+     "                        pass\n"),
+    ("unscoped-copy-loses-its-reading", CONTEXT,
+     "        return read.now if read.slot is _switchback_slot(assignment) \\\n",
+     "        return read.now if read.slot is assignment \\\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

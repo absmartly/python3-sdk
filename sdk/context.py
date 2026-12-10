@@ -1519,7 +1519,9 @@ class Context:
         # The first switchback the walk visits reads the clock once, and
         # every later switchback in the walk resolves (and the winner is
         # exposed) at that reading; unit candidates keep their own timing.
-        # A retry of the same read keeps it, so one read resolves every
+        # An override's untimed lookup under any name, a redirect included,
+        # shares it too, as Java and JS read the clock once per variable
+        # walk. A retry of the same read keeps it, so one read resolves every
         # switchback in one period. An overridden get_assignment that passes
         # its own exposed_at to super() chooses that slot's time instead.
         resolved_at = None
@@ -1544,7 +1546,7 @@ class Context:
                     "get_assignment" in self.__dict__ and self._scoped_override())
                 if scoped:
                     assignment, scoped_at, scoped_explicit = \
-                        self._scoped_lookup(name, None, None)
+                        self._scoped_lookup(name, None, None, walk=True)
                 else:
                     assignment = self.get_assignment(name)
                 if (type(assignment) is not Assignment or
@@ -1673,7 +1675,7 @@ class Context:
             read = self._switchback_read
             if read is _NO_SWITCHBACK_READ:
                 read = self._make_switchback_read()
-            scope = [experiment_name, None, None, None, None]
+            scope = [experiment_name, None, None, None, None, False]
             scopes = read.scopes
             scopes.append(scope)
             try:
@@ -1794,15 +1796,17 @@ class Context:
     def _override_assignment_at(self, experiment_name, exposed_at, now,
                                 treatment=False):
         # As _scoped_lookup, recording the returned assignment's reading on
-        # the thread for _resolved_time.
+        # the thread for _resolved_time. Outside a treatment read this is a
+        # variable walk's candidate.
         assignment, at, _ = self._scoped_lookup(experiment_name, exposed_at,
-                                                now, treatment)
+                                                now, treatment,
+                                                walk=not treatment)
         self._switchback_read.resolved = (assignment, at) \
             if at is not None else None
         return assignment
 
     def _scoped_lookup(self, experiment_name, exposed_at, now,
-                       treatment=False):
+                       treatment=False, walk=False):
         # Scope the clock reading to this lookup, not to the last lookup on
         # the thread. A released-signature override can call super(), copy
         # its result and perform nested reads without losing its changes or
@@ -1813,11 +1817,12 @@ class Context:
         read = self._switchback_read
         if read is _NO_SWITCHBACK_READ:
             read = self._make_switchback_read()
-        # [name, walk reading, {slot: its latest time} or None until the
+        # [name, read reading, {slot: its latest time} or None until the
         # first switchback lookup, {slot: whether that lookup passed an
-        # explicit time}, nested scopes merged into this one]; the list
-        # itself is the copy scope token.
-        scope = [experiment_name, now, None, None, None]
+        # explicit time}, nested scopes merged into this one, whether this
+        # is a variable walk's candidate (its reading holds for any name)];
+        # the list itself is the copy scope token.
+        scope = [experiment_name, now, None, None, None, walk]
         scopes = read.scopes
         scopes.append(scope)
         try:
@@ -2064,10 +2069,13 @@ class Context:
             read = self._make_switchback_read()
         scopes = getattr(read, "scopes", None)
         scope = scopes[-1] if scopes else None
-        if scope is not None and scope[0] == experiment_name and \
-                exposed_at is None and now is None:
+        if scope is not None and exposed_at is None and now is None and \
+                (scope[0] == experiment_name or scope[5]):
             # The override passed no time: the outer read's reading holds.
-            # An explicit exposed_at it passed to super() chooses instead.
+            # In a variable walk it holds for a lookup under any name, as
+            # Java and JS resolve every candidate at one reading; elsewhere
+            # only for the read's own name. An explicit exposed_at the
+            # override passed to super() chooses instead.
             now = scope[1]
         read.now = None
         read.slot = None
@@ -2094,6 +2102,11 @@ class Context:
                 if now is None:
                     now = exposed_at if exposed_at is not None else \
                         self.clock.millis()
+                    if scope is not None and scope[5] and \
+                            exposed_at is None:
+                        # The walk's first reading, shared by the rest of
+                        # this override's untimed lookups.
+                        scope[1] = now
                 assignment = self._get_switchback_assignment(
                     experiment_name, exposed_at, now)
                 if assignment is not None:
@@ -2179,10 +2192,14 @@ class Context:
         return default
 
     def _read_time_of(self, assignment):
-        # The reading this thread's last handoff resolved `assignment` at,
-        # or None when a nested read resolved another slot since.
+        # For a read without a timing scope (it began before the first
+        # switchback was installed): the reading this thread's last handoff
+        # resolved the slot at, for the slot itself or a copy or wrapper of
+        # it, so the returned shape never changes the result. None when a
+        # nested read resolved another slot since.
         read = self._switchback_read
-        return read.now if read.slot is assignment else None
+        return read.now if read.slot is _switchback_slot(assignment) \
+            else None
 
     def _make_switchback_read(self):
         # Made once, under the data lock, so two first switchback reads on

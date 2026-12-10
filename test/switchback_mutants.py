@@ -746,8 +746,9 @@ MUTANTS = [
      '                    elif (scoped_explicit if scoped else\n                          getattr(self._switchback_read, "explicit", False)):\n',
      '                    elif False:\n'),
     ("explicit-candidate-time-dropped", CONTEXT,
+     "                        # shared reading is the clock's.\n"
      "                        candidate_at = handed\n",
-     ""),
+     "                        # shared reading is the clock's.\n"),
     ("hook-precheck-on-the-copy", CONTEXT,
      "            try:\n"
      "                self.event_lock.acquire_write()\n"
@@ -1104,6 +1105,32 @@ MUTANTS = [
     ("read-time-of-any-slot", CONTEXT,
      "        return read.now if read.slot is _switchback_slot(assignment) \\\n",
      "        return read.now if read.slot is not None \\\n"),
+    ("read-time-of-name-match", CONTEXT,
+     "        return read.now if read.slot is _switchback_slot(assignment) \\\n",
+     "        return read.now if read.slot is not None and "
+     "_switchback_slot(assignment) is not None and read.slot.name == "
+     "_switchback_slot(assignment).name \\\n"),
+    ("walk-now-kept-when-scope-unread", CONTEXT,
+     "        if walk:\n            read.walk_now = scope[1]\n",
+     "        if walk and scope[1] is not None:\n"
+     "            read.walk_now = scope[1]\n"),
+    ("reresolve-rereads-clock", CONTEXT,
+     "                        if now is None:\n"
+     "                            now = self.clock.millis()\n"
+     "                        assignment = self._assignment_at(name, None, now)\n",
+     "                        now = self.clock.millis()\n"
+     "                        assignment = self._assignment_at(name, None, now)\n"),
+    ("explicit-candidate-rereads-clock", CONTEXT,
+     "                        candidate_at = handed\n"
+     "                        if now is None:\n"
+     "                            now = self.clock.millis()\n",
+     "                        candidate_at = handed\n"
+     "                        now = self.clock.millis()\n"),
+    ("handed-overrides-walk-reading", CONTEXT,
+     "                        candidate_at = handed\n"
+     "                        if now is None:\n"
+     "                            now = handed\n",
+     "                        now = candidate_at = handed\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

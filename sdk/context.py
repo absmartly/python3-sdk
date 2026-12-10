@@ -1576,7 +1576,12 @@ class Context:
                         if now is None:
                             now = self.clock.millis()
                     else:
-                        now = candidate_at = handed
+                        # The slot's own reading; a walk reading an untimed
+                        # lookup already took stays the walk's (a nested read
+                        # inside the override may have read later).
+                        candidate_at = handed
+                        if now is None:
+                            now = handed
             else:
                 # The unit path first, through an overridden get_assignment
                 # when a subclass has one (its released signature has no

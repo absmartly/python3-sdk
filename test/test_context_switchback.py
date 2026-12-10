@@ -6678,39 +6678,32 @@ class Review4264ab3Test(SwitchbackTestCase):
         # that loses (it reads the walk's clock at HOUR-1), an ordinary
         # alias, and target. The alias override returns target untimed
         # after the clock moved to HOUR: target is served and exposed at
-        # HOUR-1, also when a refresh makes the walk retry; an explicit
-        # time still governs its own lookup.
+        # HOUR-1. With retry, the override's first call adds a unit, so the
+        # walk is retried and must keep that reading; an explicit time still
+        # governs its own lookup.
         for pinned, retry, api in (
                 (p, r, a) for p in (None, ANCHOR + HOUR + 1)
                 for r in (False, True)
                 for a in ("get_variable_value", "peek_variable_value")):
             with self.subTest(pinned=pinned, retry=retry, api=api):
                 class Alias(Context):
+                    calls = 0
+
                     def get_assignment(self, name, exposed_at=None):
                         if name == "alias":
+                            self.calls += 1
+                            if retry and self.calls == 1:
+                                self.set_unit("late_id", "late")
                             return super().get_assignment(
                                 "target", exposed_at=pinned)
                         return super().get_assignment(name, exposed_at)
 
-                experiments = [
-                    switchback(1, "strict", audienceStrict=True,
-                               audience=STRICT_GOLD_AUDIENCE),
-                    unit_twin(2, "alias"), switchback(3, "target")]
                 self.client.published.clear()
                 self.clock.now = ANCHOR + HOUR - 1
-                context = self.subclass_context(Alias, experiments)
-                if retry:
-                    queue = context.queue_exposure
-                    hooked = []
-
-                    def hook(assignment, queue=queue, hooked=hooked,
-                             context=context, experiments=experiments):
-                        hooked.append(assignment)
-                        if len(hooked) == 1:
-                            self.refresh_to(context, *experiments)
-                        return queue(assignment)
-
-                    context.queue_exposure = hook
+                context = self.subclass_context(Alias, [
+                    switchback(1, "strict", audienceStrict=True,
+                               audience=STRICT_GOLD_AUDIENCE),
+                    unit_twin(2, "alias"), switchback(3, "target")])
                 readings = []
                 times = iter([ANCHOR + HOUR - 1])
 
@@ -6726,12 +6719,189 @@ class Review4264ab3Test(SwitchbackTestCase):
                     del self.clock.millis
                 at = ANCHOR + HOUR - 1 if pinned is None else pinned
                 arm = EXPECTED_2_ARMS[0 if pinned is None else 1]
+                self.assertEqual(2 if retry else 1, context.calls)
                 self.assertEqual(arm, value)
                 self.assertEqual([ANCHOR + HOUR - 1], readings)
                 self.assertEqual(
                     [] if api.startswith("peek") else [("target", arm, at)],
                     [(e[1], e[3], e[4]) for e in
                      self.published_exposures(context)])
+
+    def test_a_nested_read_never_moves_the_walks_reading(self):
+        # exp_unit's override looks exp_sb up untimed (the walk's reading,
+        # +5), then a public peek or treatment of exp_strict reads the clock
+        # itself (+H+7); it returns the slot that nested read looked up (or
+        # a copy), which loses. exp_sb3, the next candidate, is still
+        # resolved at +5, never at the nested read's reading.
+        import copy
+
+        for nested, shape, api in (
+                (n, s, a) for n in ("peek_treatment", "get_treatment")
+                for s in ("slot", "copy")
+                for a in ("get_variable_value", "peek_variable_value")):
+            with self.subTest(nested=nested, shape=shape, api=api):
+                class Nested(Context):
+                    stash = None
+
+                    def get_assignment(self, name, exposed_at=None):
+                        if name == "exp_unit":
+                            super().get_assignment("exp_sb")
+                            getattr(self, nested)("exp_strict")
+                            return copy.copy(self.stash) \
+                                if shape == "copy" else self.stash
+                        assignment = super().get_assignment(name, exposed_at)
+                        if name == "exp_strict":
+                            self.stash = assignment
+                        return assignment
+
+                experiments = [unit_twin(1, "exp_unit"), switchback(2),
+                               switchback(3, "exp_sb3"),
+                               switchback(5, "exp_strict", audienceStrict=True,
+                                          audience=STRICT_GOLD_AUDIENCE)]
+                experiments[1]["variants"] = [
+                    {"name": "A", "config": None},
+                    {"name": "B", "config": None}]
+                value, readings, published = self.walk_readings(
+                    Nested, experiments, api, "sb.arm", -1)
+                self.assertEqual(EXPECTED_2_ARMS[0], value)
+                self.assertEqual(
+                    [] if api.startswith("peek") else
+                    [("exp_sb3", EXPECTED_2_ARMS[0], ANCHOR + 5)],
+                    [p for p in published if p[0] == "exp_sb3"])
+
+    def test_a_first_install_read_ignores_an_explicit_relookup(self):
+        # The override's first call installs exp_sb, takes its slot, then
+        # looks exp_sb up again at an explicit +H+9 and returns the first
+        # slot. That relookup is another slot of the same experiment, so the
+        # returned one is resolved again and exposed exactly once.
+        test = self
+
+        class Relookup(Context):
+            calls = 0
+
+            def get_assignment(self, name, exposed_at=None):
+                if name == "exp_sb":
+                    self.calls += 1
+                    if self.calls == 1:
+                        test.refresh_to(self, switchback())
+                    slot = super().get_assignment(name, exposed_at)
+                    super().get_assignment(name,
+                                           exposed_at=ANCHOR + HOUR + 9)
+                    return slot
+                return super().get_assignment(name, exposed_at)
+
+        value, _, published = self.walk_readings(
+            Relookup, [unit_twin(1, "exp_sb")], "get_treatment", "exp_sb")
+        self.assertEqual([("exp_sb", value)], [p[:2] for p in published])
+
+    def test_a_later_walk_reads_the_clock_afresh(self):
+        # The first walk's override makes an untimed side lookup (+5); the
+        # second walk's override makes none. Each walk has its own reading:
+        # the second resolves exp_sb3 at the clock's next reading, +H+7.
+        class SideOnce(Context):
+            calls = 0
+
+            def get_assignment(self, name, exposed_at=None):
+                if name == "exp_unit":
+                    self.calls += 1
+                    if self.calls == 1:
+                        super().get_assignment("exp_sb")
+                return super().get_assignment(name, exposed_at)
+
+        experiments = [unit_twin(1, "exp_unit", unitType="absent"),
+                       switchback(2), switchback(3, "exp_sb3")]
+        experiments[1]["variants"] = [{"name": "A", "config": None},
+                                      {"name": "B", "config": None}]
+        self.client.published.clear()
+        self.clock.now = ANCHOR + 5
+        context = self.subclass_context(SideOnce, experiments)
+        times = iter([ANCHOR + 5])
+        self.clock.millis = lambda: next(times, ANCHOR + HOUR + 7)
+        try:
+            first = context.peek_variable_value("sb.arm", -1)
+            second = context.get_variable_value("sb.arm", -1)
+        finally:
+            del self.clock.millis
+        self.assertEqual((EXPECTED_2_ARMS[0], EXPECTED_2_ARMS[1]),
+                         (first, second))
+        self.assertEqual([("exp_sb3", EXPECTED_2_ARMS[1], ANCHOR + HOUR + 7)],
+                         [(e[1], e[3], e[4]) for e in
+                          self.published_exposures(context)])
+
+    def test_a_stale_slot_after_a_side_lookup_takes_the_walks_reading(self):
+        # An earlier peek caches exp_sb3's slot. The walk's override then
+        # makes an untimed side lookup (+5) and returns that stale slot: the
+        # walk resolves exp_sb3 again at its reading, +5, without reading
+        # the clock again.
+        class Cached(Context):
+            stash = None
+            armed = False
+
+            def get_assignment(self, name, exposed_at=None):
+                if name == "exp_unit" and self.armed:
+                    super().get_assignment("exp_sb")
+                    return self.stash
+                assignment = super().get_assignment(name, exposed_at)
+                if name == "exp_sb3" and self.stash is None:
+                    self.stash = assignment
+                return assignment
+
+        experiments = [unit_twin(1, "exp_unit"), switchback(2),
+                       switchback(3, "exp_sb3")]
+        experiments[1]["variants"] = [{"name": "A", "config": None},
+                                      {"name": "B", "config": None}]
+        self.client.published.clear()
+        self.clock.now = ANCHOR + 1
+        context = self.subclass_context(Cached, experiments)
+        readings = []
+        times = iter([ANCHOR + 1, ANCHOR + 5])
+
+        def millis():
+            value = next(times, ANCHOR + HOUR + 7)
+            readings.append(value)
+            return value
+
+        self.clock.millis = millis
+        try:
+            context.peek_treatment("exp_sb3")
+            context.armed = True
+            value = context.get_variable_value("sb.arm", -1)
+        finally:
+            del self.clock.millis
+        self.assertEqual(EXPECTED_2_ARMS[0], value)
+        self.assertEqual([ANCHOR + 1, ANCHOR + 5], readings)
+        self.assertEqual([("exp_sb3", EXPECTED_2_ARMS[0], ANCHOR + 5)],
+                         [(e[1], e[3], e[4]) for e in
+                          self.published_exposures(context)])
+
+    def test_an_explicit_loser_after_a_side_lookup_keeps_the_reading(self):
+        # The override makes an untimed side lookup (+5), then returns
+        # exp_strict looked up at an explicit +H+9, which loses. The explicit
+        # time governs exp_strict only: exp_sb3 is still resolved at +5.
+        class ExplicitLoser(Context):
+            def get_assignment(self, name, exposed_at=None):
+                if name == "exp_unit":
+                    super().get_assignment("exp_sb")
+                    return super().get_assignment(
+                        "exp_strict", exposed_at=ANCHOR + HOUR + 9)
+                return super().get_assignment(name, exposed_at)
+
+        experiments = [unit_twin(1, "exp_unit"), switchback(2),
+                       switchback(3, "exp_sb3"),
+                       switchback(5, "exp_strict", audienceStrict=True,
+                                  audience=STRICT_GOLD_AUDIENCE)]
+        for experiment in (experiments[1], experiments[3]):
+            experiment["variants"] = [{"name": "A", "config": None},
+                                      {"name": "B", "config": None}]
+        for api in ("get_variable_value", "peek_variable_value"):
+            with self.subTest(api=api):
+                value, readings, published = self.walk_readings(
+                    ExplicitLoser, experiments, api, "sb.arm", -1)
+                self.assertEqual(EXPECTED_2_ARMS[0], value)
+                self.assertEqual([ANCHOR + 5], readings)
+                self.assertEqual(
+                    [] if api.startswith("peek") else
+                    [("exp_sb3", EXPECTED_2_ARMS[0], ANCHOR + 5)], published)
 
     def test_a_first_installed_switchback_keeps_its_lookup(self):
         # exp_sb is ordinary when the read starts. The override's first call

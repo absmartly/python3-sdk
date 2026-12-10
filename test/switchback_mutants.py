@@ -53,10 +53,9 @@ def analysis_field(name):
 # refresh always invalidates the walk, which then retries at its kept
 # reading: the slot resolved at the later reading is neither returned nor
 # exposed. test_walk_double_handoff_after_a_switchback_keeps_the_reading
-# pins the result. Also not probed: dropping _read_time_of's slot check.
-# It is only consulted when get_assignment is not overridden, and the
-# native get_assignment returns the very slot its handoff stamped, with no
-# read in between that could stamp another; the check is defensive only.
+# pins the result. _read_time_of's slot check is probed below: an
+# overridden read that began before the first switchback was installed has
+# no scope and reaches it, so it must match only the slot returned.
 MUTANTS = [
     # Cluster order and serving unit.
     ("cluster-order-sorted", SERVING,
@@ -1004,8 +1003,8 @@ MUTANTS = [
      "        return getattr(method, \"__func__\", None) is not Context.get_assignment\n",
      "        return False\n"),
     ("scope-leaks-on-exception", CONTEXT,
-     "        finally:\n            scopes.pop()\n        if scope[2] is None:\n",
-     "        except BaseException:\n            raise\n        scopes.pop()\n        if scope[2] is None:\n"),
+     "        finally:\n            scopes.pop()\n        if walk:\n",
+     "        except BaseException:\n            raise\n        scopes.pop()\n        if walk:\n"),
     ("native-reads-scoped", CONTEXT,
      "        scoped = self._had_switchbacks and (\n            type(self) is not Context and\n",
      "        scoped = self._had_switchbacks and (\n            True or\n"),
@@ -1092,6 +1091,19 @@ MUTANTS = [
     ("unscoped-copy-loses-its-reading", CONTEXT,
      "        return read.now if read.slot is _switchback_slot(assignment) \\\n",
      "        return read.now if read.slot is assignment \\\n"),
+    ("walk-side-lookup-reading-dropped", CONTEXT,
+     "                    now = self._switchback_read.walk_now\n",
+     "                    pass\n"),
+    ("walk-shares-an-explicit-time", CONTEXT,
+     "                    if scope is not None and scope[5] and \\\n"
+     "                            exposed_at is None:\n",
+     "                    if scope is not None and scope[5]:\n"),
+    ("treatment-scope-is-walk", CONTEXT,
+     "            scope = [experiment_name, None, None, None, None, False]\n",
+     "            scope = [experiment_name, None, None, None, None, True]\n"),
+    ("read-time-of-any-slot", CONTEXT,
+     "        return read.now if read.slot is _switchback_slot(assignment) \\\n",
+     "        return read.now if read.slot is not None \\\n"),
     ("assigner-step-unclamped", ASSIGNER,
      "        j = min(i, math.floor(prob * (i + 1)))",
      "        j = math.floor(prob * (i + 1))"),

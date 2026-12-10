@@ -309,13 +309,15 @@ _NO_SWITCHBACK_READ = _NoSwitchbackRead()
 
 class _SwitchbackRead(threading.local):
     # Per thread: the stack of override scopes (the innermost read's last),
-    # the reading the last handoff resolved a slot at, and the hook being
-    # forwarded. Class defaults, so reads are plain attribute loads.
+    # the reading the last handoff resolved a slot at, the reading a variable
+    # walk's last override scope took, and the hook being forwarded. Class
+    # defaults, so reads are plain attribute loads.
     resolved = None
     forwarded = None
     now = None
     slot = None
     explicit = False
+    walk_now = None
 
     def __init__(self):
         self.scopes = []
@@ -1547,6 +1549,9 @@ class Context:
                 if scoped:
                     assignment, scoped_at, scoped_explicit = \
                         self._scoped_lookup(name, None, None, walk=True)
+                    # An untimed lookup the override made, under any name,
+                    # took the walk's one reading.
+                    now = self._switchback_read.walk_now
                 else:
                     assignment = self.get_assignment(name)
                 if (type(assignment) is not Assignment or
@@ -1558,7 +1563,8 @@ class Context:
                         # A nested read replaced the handoff's reading, or
                         # the override returned a copy: resolve again, at the
                         # time the override's own lookup chooses.
-                        now = self.clock.millis()
+                        if now is None:
+                            now = self.clock.millis()
                         assignment = self._assignment_at(name, None, now)
                         if _switchback_slot(assignment) is not None:
                             candidate_at = self._resolved_time(assignment, now)
@@ -1567,7 +1573,8 @@ class Context:
                         # The candidate's own (explicit) time; the walk's
                         # shared reading is the clock's.
                         candidate_at = handed
-                        now = self.clock.millis()
+                        if now is None:
+                            now = self.clock.millis()
                     else:
                         now = candidate_at = handed
             else:
@@ -1837,6 +1844,8 @@ class Context:
                                                  exposed_at=exposed_at)
         finally:
             scopes.pop()
+        if walk:
+            read.walk_now = scope[1]
         if scope[2] is None:
             # No switchback was looked up in this scope: nothing the
             # override returns carries a reading from it.

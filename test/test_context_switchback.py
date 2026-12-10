@@ -6211,15 +6211,16 @@ class Review4636365Test(SwitchbackTestCase):
         # The override returns exp_strict looked up with no time; the clock
         # moves on after its first reading. The walk keeps that one reading
         # for every switchback: exp_sb3 wins at +5, the clock read once.
-        # The slot is returned as is, as a copy, or stashed by a nested peek
-        # of alias: in each shape its lookup stays untimed. In "own-first"
+        # The slot is returned as is, as a copy, or stashed (as the slot or a
+        # copy) by a nested peek of alias: in each shape its lookup stays
+        # untimed, so the walk keeps that reading. In "own-first"
         # the override's own untimed lookup is followed by a nested peek
         # that looks the same slot up at an explicit +7, which must not
         # make the outer lookup explicit.
         import copy
 
         for shape, api in ((s, a) for s in ("slot", "copy", "nested",
-                                            "own-first")
+                                            "nested-copy", "own-first")
                            for a in ("get_variable_value",
                                      "peek_variable_value")):
             with self.subTest(shape=shape, api=api):
@@ -6228,15 +6229,17 @@ class Review4636365Test(SwitchbackTestCase):
                 class Untimed(Context):
                     def get_assignment(self, name, exposed_at=None):
                         if name == "alias":
-                            stash.append(super().get_assignment(
+                            slot = super().get_assignment(
                                 "exp_strict", exposed_at=ANCHOR + 7
-                                if shape == "own-first" else None))
+                                if shape == "own-first" else None)
+                            stash.append(copy.copy(slot)
+                                         if shape == "nested-copy" else slot)
                         if name == "exp_unit":
                             if shape == "own-first":
                                 slot = super().get_assignment("exp_strict")
                                 self.peek_treatment("alias")
                                 return slot
-                            if shape == "nested":
+                            if shape in ("nested", "nested-copy"):
                                 self.peek_treatment("alias")
                                 return stash[-1]
                             slot = super().get_assignment("exp_strict")
@@ -6267,6 +6270,37 @@ class Review4636365Test(SwitchbackTestCase):
                 self.assertEqual(expected,
                                  [(e[1], e[3], e[4]) for e in
                                   self.published_exposures(context)])
+
+    def test_a_nested_untimed_lookup_keeps_an_explicit_one_explicit(self):
+        # The override looks exp_strict up at an explicit +7, then peeks
+        # alias, whose untimed lookup of the same slot reads the clock (+5),
+        # and returns its own slot. Its explicit time governs exp_strict only
+        # and is never the walk's reading: exp_sb3 is resolved at the clock's
+        # next reading, +H+7.
+        class ExplicitOwn(Context):
+            def get_assignment(self, name, exposed_at=None):
+                if name == "alias":
+                    super().get_assignment("exp_strict")
+                if name == "exp_unit":
+                    slot = super().get_assignment(
+                        "exp_strict", exposed_at=ANCHOR + 7)
+                    self.peek_treatment("alias")
+                    return slot
+                return super().get_assignment(name, exposed_at)
+
+        self.client.published.clear()
+        self.clock.now = ANCHOR + 5
+        context = self.strict_context(ExplicitOwn)
+        times = iter([ANCHOR + 5])
+        self.clock.millis = lambda: next(times, ANCHOR + HOUR + 7)
+        try:
+            value = context.get_variable_value("sb.arm", -1)
+        finally:
+            del self.clock.millis
+        self.assertEqual(EXPECTED_2_ARMS[1], value)
+        self.assertEqual([("exp_sb3", EXPECTED_2_ARMS[1], ANCHOR + HOUR + 7)],
+                         [(e[1], e[3], e[4]) for e in
+                          self.published_exposures(context)])
 
     def test_an_instance_override_reads_the_walk_in_its_own_scope(self):
         # The same shapes through a get_assignment assigned on the context

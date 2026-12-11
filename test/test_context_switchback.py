@@ -2593,7 +2593,6 @@ class SwitchbackHandoffTimingTest(SwitchbackTestCase):
 class SwitchbackEpochAndKeyTest(SwitchbackTestCase):
 
     def test_renaming_a_linked_unit_type_is_a_new_epoch(self):
-        # Same path, another unit type: only the map key changes.
         context = self.create_context(
             [switchback(switchbackClusters=clusters(UNIT_TYPE, CLUSTER_PATH))],
             units={UNIT_TYPE: UID, "user_id": "u1"})
@@ -2850,8 +2849,7 @@ class NoSwitchbackCostTest(SwitchbackTestCase):
 
 
 class SwitchbackReentrancyTest(SwitchbackTestCase):
-    """Released contracts the unit-path routing must keep (sdk-review on
-    d06fadd)."""
+    """Released contracts the unit-path routing must keep."""
 
     def test_reentrant_custom_field_callbacks_never_hang_two_threads(self):
         # A malformed json custom field logs an error to the customer's
@@ -2956,7 +2954,7 @@ class SwitchbackReentrancyTest(SwitchbackTestCase):
 
 
 class SwitchbackRoutingStallTest(SwitchbackTestCase):
-    """Contracts measured unpinned by the sdk-review on fd6bfda."""
+    """Routing of former switchbacks and stalled handoffs."""
 
     def test_historic_exposure_after_a_switchback_became_a_unit(self):
         # A peek opens the switchback's epoch; a refresh restores the name
@@ -3110,7 +3108,7 @@ class SwitchbackRoutingStallTest(SwitchbackTestCase):
 
 
 class SwitchbackHookAndNestedReadTest(SwitchbackTestCase):
-    """Jervasion round 7 and CodeRabbit on 586312b."""
+    """Queue hooks, override fills and nested reads around switchbacks."""
 
     def test_override_fill_never_serves_a_unit_slot_for_a_switchback(self):
         # A unit override cached for a variant the experiment lacks; a
@@ -4926,9 +4924,7 @@ class SwitchbackHookScopeTest(SwitchbackTestCase):
                 self.assertEqual([], self.published_exposures(context))
 
     def test_a_nested_hook_restores_the_outer_forwarding_record(self):
-        # The hook for exp_sb reads exp_sb2 (whose own hook runs nested),
-        # then refreshes exp_sb to a unit definition and forwards its view
-        # unchanged: both exposures are kept.
+        # Both exposures are kept.
         self.clock.now = ANCHOR + 5
         context = self.create_context([switchback(),
                                        switchback(2, "exp_sb2")])
@@ -4948,8 +4944,6 @@ class SwitchbackHookScopeTest(SwitchbackTestCase):
                                 self.published_exposures(context)))
 
     def test_a_view_pointed_at_another_slot_requires_attribution(self):
-        # The hook points its view at another switchback's slot, whose
-        # definition a refresh replaced, and forwards it: rejected.
         from sdk.context import _switchback_slot
         self.clock.now = ANCHOR + 5
         context = self.create_context([switchback(),
@@ -4989,9 +4983,7 @@ class SwitchbackHookScopeTest(SwitchbackTestCase):
 
 class ForwardedViewAttributionTest(SwitchbackTestCase):
     def test_forwarding_survives_an_unrelated_unit_added_by_the_hook(self):
-        # The hook adds a unit no cluster source links, then refreshes
-        # exp_sb to a unit definition and forwards its view unchanged: the
-        # attribution is unchanged, so the exposure is kept.
+        # The attribution is unchanged, so the exposure is kept.
         from sdk.context import Context
         test = self
 
@@ -5018,8 +5010,6 @@ class ForwardedViewAttributionTest(SwitchbackTestCase):
     def test_direct_queue_rejects_a_slot_of_a_replaced_schedule(self):
         # A slot saved in period 1 of a one-hour grid; a refresh to
         # iteration 2 on a two-hour grid puts the same time in period 0.
-        # The old slot is rejected without being consumed, and the new
-        # read is the only exposure.
         self.clock.now = ANCHOR + HOUR + 10
         context = self.create_context([switchback()])
         old = context.get_assignment("exp_sb")
@@ -5035,8 +5025,6 @@ class ForwardedViewAttributionTest(SwitchbackTestCase):
                           self.published_exposures(context)])
 
     def test_same_schedule_direct_queue_still_publishes(self):
-        # A refresh that keeps the switchback identity keeps the slot
-        # queueable.
         self.clock.now = ANCHOR + HOUR + 10
         context = self.create_context([switchback()])
         slot = context.get_assignment("exp_sb")
@@ -5213,10 +5201,8 @@ class NonFiniteUnitExposureTest(SwitchbackTestCase):
                                       self.published_exposures(context)])
 
     def test_a_switchback_handed_back_for_an_ordinary_name_is_exposed(self):
-        # A released-signature override returns the switchback slot of
-        # exp_sb for the ordinary name exp_unit. A non-finite time on the
-        # read leaves the switchback's own timing in charge: it is exposed
-        # at the slot's own reading, not suppressed as an ordinary read is.
+        # With a non-finite time on the read the slot is exposed at its own
+        # reading, not suppressed as an ordinary read is.
         from sdk.context import Context
 
         class Redirect(Context):
@@ -5256,7 +5242,6 @@ class NonFiniteUnitExposureTest(SwitchbackTestCase):
 
         shapes = {"native": None, "subclass": subclass_copy,
                   "wrapper": lambda a: SimpleNamespace(**vars(a)),
-                  # A switchback_slot that is not an SDK slot is ordinary.
                   "foreign-slot": lambda a: SimpleNamespace(
                       **dict(vars(a), switchback_slot=object()))}
         for (name, shape), value in ((s, v) for s in shapes.items()
@@ -5289,9 +5274,6 @@ class NonFiniteUnitExposureTest(SwitchbackTestCase):
                            self.published_exposures(context)))
 
     def test_a_switchback_override_pinning_a_finite_time_still_exposes(self):
-        # A genuine switchback slot keeps its own reading: an override that
-        # pins every lookup of exp_sb at +7 exposes at +7 even when the read
-        # passes a non-finite time.
         from sdk.context import Context
 
         class Pin(Context):
@@ -5338,8 +5320,7 @@ class NonFiniteUnitExposureTest(SwitchbackTestCase):
 
                 self.client.published.clear()
                 self.clock.now = ANCHOR + 5
-                # x always draws arm 0 and the retired switchback serves
-                # arm 1, so the result shows which assignment was served.
+                # x draws arm 0 and the retired switchback serves arm 1.
                 context = self.subclass_context(
                     Redirect,
                     [switchback(), unit_twin(2, "x", unitType="visitor",
@@ -5422,8 +5403,6 @@ class RedirectedSwitchbackTimingTest(SwitchbackTestCase):
                                        exposed_at=None):
                         if experiment_name == "exp_unit":
                             if last:
-                                # The unrelated lookup is made after the
-                                # returned one was wrapped.
                                 result = shape(super().get_assignment(
                                     "exp_sb2"))
                                 super().get_assignment(
@@ -7221,8 +7200,9 @@ class DiscardedLookupTest(SwitchbackTestCase):
         # either lookup. The override looks exp_sb up at +9 (store-43),
         # discards it, and returns its +7 lookup (store-42) as the slot, a
         # copy or a wrapper. The +7 lookup is the read's one resolution:
-        # store-42's arm is served and exposed at +7. The +9 lookup neither
-        # stamps the exposure nor seeds the period's cluster.
+        # store-42's arm is served and exposed once, at +7 (not relabelled,
+        # not dropped). The +9 lookup neither stamps the exposure nor seeds
+        # the period's cluster; the +7 read then pins the period's arm.
         import copy
         from types import SimpleNamespace
 
@@ -7255,6 +7235,16 @@ class DiscardedLookupTest(SwitchbackTestCase):
                         [("exp_sb", expected, ANCHOR + 7)],
                         [(e[1], e[3], e[4]) for e in
                          self.published_exposures(context)])
+                    # The +7 read was the period's first effective read: the
+                    # arm stays pinned for the period (a later cluster
+                    # change takes effect next period) and nothing more is
+                    # exposed in it.
+                    context.set_attribute(CLUSTER_PATH, "store-43")
+                    self.clock.now = ANCHOR + 30
+                    self.assertEqual(expected, context.get_treatment("exp_sb"))
+                    self.assertEqual(expected,
+                                     context.get_variable_value("sb.arm", -1))
+                    self.assertEqual([], self.published_exposures(context))
 
     def test_a_handed_off_treatment_drops_a_discarded_seed(self):
         # exp_sb is installed but not routed by name (as after a refresh

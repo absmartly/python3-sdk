@@ -1848,9 +1848,7 @@ class Context:
 
     def _override_assignment_at(self, experiment_name, exposed_at, now,
                                 treatment=False):
-        # As _scoped_lookup, recording the returned assignment's reading on
-        # the thread for _resolved_time. Outside a treatment read this is a
-        # variable walk's candidate.
+        # Outside a treatment read this is a variable walk's candidate.
         assignment, at, _ = self._scoped_lookup(experiment_name, exposed_at,
                                                 now, treatment,
                                                 walk=not treatment)
@@ -1894,8 +1892,6 @@ class Context:
         if walk:
             read.walk_now = scope[1]
         if scope[2] is None:
-            # No switchback was looked up in this scope: nothing the
-            # override returns carries a reading from it.
             return assignment, None, False
         at, explicit = _close_scope(scope, scopes, assignment)
         return self._unseed_discarded(scope, assignment, at), at, explicit
@@ -2256,8 +2252,7 @@ class Context:
         # cannot move it.
         # Callers check _had_switchbacks first and inline the class check,
         # so contexts that never had a switchback pay nothing more and
-        # this only runs for a method assigned on the instance. The class
-        # attribute, unless an instance attribute shadows it.
+        # this only runs for a method assigned on the instance.
         method = self.__dict__.get("get_assignment")
         if method is None:
             return type(self).get_assignment is not Context.get_assignment

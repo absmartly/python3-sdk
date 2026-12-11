@@ -246,8 +246,8 @@ MUTANTS = [
     ("retain-three-periods", CONTEXT,
      "_SWITCHBACK_RETAINED_PERIODS = 2", "_SWITCHBACK_RETAINED_PERIODS = 3"),
     ("evict-newest-period", CONTEXT,
-     "            evicted = min(p for p in epoch.periods if p != keep)",
-     "            evicted = max(p for p in epoch.periods if p != keep)"),
+     "            evicted = min(p for p in settled if p != keep)",
+     "            evicted = max(p for p in settled if p != keep)"),
     ("epoch-slots-kept", CONTEXT,
      "                self._drop_switchback_epoch(experiment_name)\n"
      "            if switchback is None:",
@@ -984,8 +984,8 @@ MUTANTS = [
      '                if scoped:\n                    assignment, scoped_at, _ = self._scoped_lookup(\n',
      '                if False:\n                    assignment, scoped_at, _ = self._scoped_lookup(\n'),
     ('scoped-treatment-drops-the-keyword', CONTEXT,
-     '            try:\n                assignment = self.get_assignment(experiment_name,\n                                                 exposed_at=exposed_at)\n            finally:\n                scopes.pop()\n            if scope[2] is None:\n                scoped_at',
-     '            try:\n                assignment = self.get_assignment(experiment_name)\n            finally:\n                scopes.pop()\n            if scope[2] is None:\n                scoped_at'),
+     '            try:\n                assignment = self.get_assignment(experiment_name,\n                                                 exposed_at=exposed_at)\n                scopes.pop()\n                if scope[2] is None:',
+     '            try:\n                assignment = self.get_assignment(experiment_name)\n                scopes.pop()\n                if scope[2] is None:'),
     ("scoping-cleared-on-refresh", CONTEXT,
      "            if switchbacks:\n"
      "                self._had_switchbacks = True\n",
@@ -1006,8 +1006,47 @@ MUTANTS = [
      "        return getattr(method, \"__func__\", None) is not Context.get_assignment\n",
      "        return False\n"),
     ("scope-leaks-on-exception", CONTEXT,
-     "        finally:\n            scopes.pop()\n        if walk:\n",
-     "        except BaseException:\n            raise\n        scopes.pop()\n        if walk:\n"),
+     "            # A raising override (or nested read) keeps none of the slots\n"
+     "            # its lookups installed.\n"
+     "            if scopes and scopes[-1] is scope:\n"
+     "                scopes.pop()\n",
+     "            # A raising override (or nested read) keeps none of the slots\n"
+     "            # its lookups installed.\n"),
+    ("raising-read-keeps-its-installs", CONTEXT,
+     "                scopes.pop()\n"
+     "            self._settle_installs(scope, scopes, None)\n"
+     "            raise\n"
+     "        self._settle_installs(scope, scopes, assignment)\n"
+     "        return assignment, at, explicit\n",
+     "                scopes.pop()\n"
+     "            raise\n"
+     "        self._settle_installs(scope, scopes, assignment)\n"
+     "        return assignment, at, explicit\n"),
+    ("raising-treatment-keeps-its-installs", CONTEXT,
+     "                self._settle_installs(scope, scopes, None)\n"
+     "                raise\n"
+     "            self._settle_installs(scope, scopes, assignment)\n"
+     "        else:\n",
+     "                raise\n"
+     "            self._settle_installs(scope, scopes, assignment)\n"
+     "        else:\n"),
+    ("reresolve-outside-the-scope", CONTEXT,
+     "        scopes = self._switchback_read.scopes\n"
+     "        scopes.append(scope)\n"
+     "        try:\n"
+     "            resolved = self._get_switchback_assignment(slot.name, at, at)\n"
+     "        finally:\n"
+     "            scopes.pop()\n",
+     "        resolved = self._get_switchback_assignment(slot.name, at, at)\n"),
+    ("pending-period-counted-in-trim", CONTEXT,
+     "        settled = [p for p in epoch.periods if p not in epoch.pending]\n",
+     "        settled = list(epoch.periods)\n"),
+    ("pending-period-not-marked", CONTEXT,
+     "                    pending[period] = pending.get(period, 0) + 1\n",
+     "                    pass\n"),
+    ("pending-period-never-released", CONTEXT,
+     "                    left = epoch.pending.get(slot._period, 0) - 1\n",
+     "                    left = epoch.pending.get(slot._period, 0)\n"),
     ("native-reads-scoped", CONTEXT,
      "        scoped = self._had_switchbacks and (\n            type(self) is not Context and\n",
      "        scoped = self._had_switchbacks and (\n            True or\n"),
@@ -1117,9 +1156,9 @@ MUTANTS = [
      "                        if now is None:\n"
      "                            now = handed\n"),
     ("walk-now-kept-when-scope-unread", CONTEXT,
-     "        if walk:\n            read.walk_now = scope[1]\n",
-     "        if walk and scope[1] is not None:\n"
-     "            read.walk_now = scope[1]\n"),
+     "            if walk:\n                read.walk_now = scope[1]\n",
+     "            if walk and scope[1] is not None:\n"
+     "                read.walk_now = scope[1]\n"),
     ("reresolve-rereads-clock", CONTEXT,
      "                        if now is None:\n"
      "                            now = self.clock.millis()\n"
@@ -1152,9 +1191,9 @@ MUTANTS = [
      "                    scope[5][cached_serving] = now\n",
      "                    pass\n"),
     ("treatment-keeps-a-discarded-seed", CONTEXT,
-     "                assignment = self._unseed_discarded(scope, assignment,\n"
-     "                                                    scoped_at)\n",
-     ""),
+     "                    assignment = self._unseed_discarded(scope, assignment,\n"
+     "                                                        scoped_at)\n",
+     "                    pass\n"),
     ("discarded-seed-dropped-unretired", CONTEXT,
      "            if not self._retire(slot):\n"
      "                return assignment\n",
@@ -1214,7 +1253,8 @@ MUTANTS = [
      "                    pass\n"
      "                else:\n"),
     ("discarded-install-period-retained", CONTEXT,
-     "                    if epoch is not None and slot._period is not None:\n"
+     "                    if epoch is not None and slot._period is not None and \\\n"
+     "                            slot._period not in epoch.pending:\n"
      "                        epoch.periods.discard(slot._period)\n",
      "                    pass\n"),
     ("scoped-install-trims-at-once", CONTEXT,

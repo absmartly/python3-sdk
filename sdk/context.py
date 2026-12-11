@@ -432,11 +432,14 @@ class _SwitchbackEpoch:
     # The slots of one switchback experiment created under one generation:
     # its bare-name slot (pre-anchor, unservable or legacy) and the indices
     # of its period slots.
-    __slots__ = ("generation", "periods")
+    __slots__ = ("generation", "periods", "pending")
 
     def __init__(self, generation):
         self.generation = generation
         self.periods = set()
+        # {period: reads still holding it provisionally}; see
+        # Context._settle_installs.
+        self.pending = {}
 
 
 def _switchback_slot_key(experiment_name, period):
@@ -1748,17 +1751,22 @@ class Context:
             scope = [experiment_name, None, None, None, False, None, None]
             scopes = read.scopes
             scopes.append(scope)
+            assignment = None
             try:
                 assignment = self.get_assignment(experiment_name,
                                                  exposed_at=exposed_at)
-            finally:
                 scopes.pop()
-            if scope[2] is None:
-                scoped_at = None
-            else:
-                scoped_at = _close_scope(scope, scopes, assignment)[0]
-                assignment = self._unseed_discarded(scope, assignment,
-                                                    scoped_at)
+                if scope[2] is None:
+                    scoped_at = None
+                else:
+                    scoped_at = _close_scope(scope, scopes, assignment)[0]
+                    assignment = self._unseed_discarded(scope, assignment,
+                                                        scoped_at)
+            except BaseException:
+                if scopes and scopes[-1] is scope:
+                    scopes.pop()
+                self._settle_installs(scope, scopes, None)
+                raise
             self._settle_installs(scope, scopes, assignment)
         else:
             assignment = self.get_assignment(experiment_name,
@@ -1910,15 +1918,20 @@ class Context:
             else:
                 assignment = self.get_assignment(experiment_name,
                                                  exposed_at=exposed_at)
-        finally:
             scopes.pop()
-        if walk:
-            read.walk_now = scope[1]
-        if scope[2] is None:
-            self._settle_installs(scope, scopes, assignment)
-            return assignment, None, False
-        at, explicit = _close_scope(scope, scopes, assignment)
-        assignment = self._unseed_discarded(scope, assignment, at)
+            if walk:
+                read.walk_now = scope[1]
+            at, explicit = None, False
+            if scope[2] is not None:
+                at, explicit = _close_scope(scope, scopes, assignment)
+                assignment = self._unseed_discarded(scope, assignment, at)
+        except BaseException:
+            # A raising override (or nested read) keeps none of the slots
+            # its lookups installed.
+            if scopes and scopes[-1] is scope:
+                scopes.pop()
+            self._settle_installs(scope, scopes, None)
+            raise
         self._settle_installs(scope, scopes, assignment)
         return assignment, at, explicit
 
@@ -1942,6 +1955,14 @@ class Context:
         kept = _switchback_slot(assignment)
         try:
             self.context_lock.acquire_write()
+            for name, key, slot, replaced in installs:
+                epoch = self._switchback_epochs.get(name)
+                if epoch is not None and slot._period is not None:
+                    left = epoch.pending.get(slot._period, 0) - 1
+                    if left > 0:
+                        epoch.pending[slot._period] = left
+                    else:
+                        epoch.pending.pop(slot._period, None)
             for name, key, slot, replaced in reversed(installs):
                 if slot is kept or self.assignment_cache.get(key) is not slot \
                         or not self._retire(slot):
@@ -1951,7 +1972,8 @@ class Context:
                 else:
                     del self.assignment_cache[key]
                     epoch = self._switchback_epochs.get(name)
-                    if epoch is not None and slot._period is not None:
+                    if epoch is not None and slot._period is not None and \
+                            slot._period not in epoch.pending:
                         epoch.periods.discard(slot._period)
             for name in {install[0] for install in installs}:
                 self._trim_switchback_periods(
@@ -1999,7 +2021,14 @@ class Context:
                 del self.assignment_cache[key]
         finally:
             self.context_lock.release_write()
-        resolved = self._get_switchback_assignment(slot.name, at, at)
+        # Inside the read's scope again, so this install is provisional
+        # like the read's other lookups (no trimming before it settles).
+        scopes = self._switchback_read.scopes
+        scopes.append(scope)
+        try:
+            resolved = self._get_switchback_assignment(slot.name, at, at)
+        finally:
+            scopes.pop()
         if resolved is None or assignment is slot:
             return assignment if resolved is None else resolved
         # Each field the override changed is kept as it set it. A copy of
@@ -2805,6 +2834,9 @@ class Context:
                     scope[6] = []
                 scope[6].append((experiment_name, slot_key, assignment,
                                  cached))
+                if period is not None:
+                    pending = self._switchback_epochs[experiment_name].pending
+                    pending[period] = pending.get(period, 0) + 1
             return assignment
         finally:
             self.context_lock.release_write()
@@ -3050,8 +3082,12 @@ class Context:
         epoch = self._switchback_epochs.get(experiment_name)
         if epoch is None:
             return
-        while len(epoch.periods) > _SWITCHBACK_RETAINED_PERIODS:
-            evicted = min(p for p in epoch.periods if p != keep)
+        # Periods another read still holds provisionally are neither counted
+        # nor evicted: they may yet be discarded.
+        settled = [p for p in epoch.periods if p not in epoch.pending]
+        while len(settled) > _SWITCHBACK_RETAINED_PERIODS:
+            evicted = min(p for p in settled if p != keep)
+            settled.remove(evicted)
             epoch.periods.discard(evicted)
             self.assignment_cache.pop(
                 _switchback_slot_key(experiment_name, evicted), None)

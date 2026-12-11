@@ -7748,6 +7748,218 @@ class DiscardedLookupTest(SwitchbackTestCase):
         context.get_treatment("exp_sb")
         self.assertEqual({1, 2}, context._switchback_epochs["exp_sb"].periods)
 
+    def test_a_raising_override_keeps_none_of_its_lookups(self):
+        # An inner override looks exp_sb up at +H+9 (period 1, store-43)
+        # and raises; the outer override catches it and returns its own +7
+        # lookup. A later plain read at +H+7 is period 1's first effective
+        # read: store-42's period-1 arm, exposed at +H+7.
+        class Raising(Context):
+            armed = True
+
+            def get_assignment(self, name, exposed_at=None):
+                if name == "inner":
+                    super().get_assignment("exp_sb",
+                                           exposed_at=ANCHOR + HOUR + 9)
+                    raise RuntimeError("inner")
+                if name == "exp_sb" and self.armed:
+                    try:
+                        self.peek_treatment("inner")
+                    except RuntimeError:
+                        pass
+                    return super().get_assignment(name, exposed_at=ANCHOR + 7)
+                return super().get_assignment(name, exposed_at)
+
+        self.client.published.clear()
+        self.clock.now = ANCHOR
+        context = self.subclass_context(
+            Raising, [switchback(), unit_twin(2, "inner")])
+        context.set_attribute(CLUSTER_PATH, "store-42")
+        self.clock.now = ANCHOR + HOUR + 8
+        context.set_attribute(CLUSTER_PATH, "store-43")
+        self.clock.now = ANCHOR + HOUR + 20
+        first = draw("store-42", 0, 2)
+        self.assertEqual(first, context.get_treatment("exp_sb"))
+        context.armed = False
+        self.clock.now = ANCHOR + HOUR + 7
+        second = draw("store-42", 1, 2)
+        self.assertEqual(second, context.get_treatment("exp_sb"))
+        self.assertEqual(
+            [("exp_sb", first, ANCHOR + 7),
+             ("exp_sb", second, ANCHOR + HOUR + 7)],
+            [(e[1], e[3], e[4]) for e in
+             self.published_exposures(context)])
+
+    def test_raising_overrides_leave_the_cache_bounded(self):
+        # Each read's override looks up a new period, then raises: no period
+        # it looked up is retained.
+        class Raising(Context):
+            def get_assignment(self, name, exposed_at=None):
+                if name == "exp_sb":
+                    super().get_assignment(
+                        name, exposed_at=ANCHOR + self.period * HOUR + 5)
+                    raise RuntimeError("raise")
+                return super().get_assignment(name, exposed_at)
+
+        self.clock.now = ANCHOR + 5
+        context = self.subclass_context(Raising, [switchback()])
+        context.peek_treatment = Context.peek_treatment.__get__(context)
+        for period in range(20):
+            context.period = period
+            with self.assertRaises(RuntimeError):
+                context.get_treatment("exp_sb")
+        epoch = context._switchback_epochs.get("exp_sb")
+        self.assertTrue(epoch is None or not epoch.periods, epoch.periods)
+        self.assertEqual(
+            [], [k for k in context.assignment_cache
+                 if isinstance(k, tuple) and k[0] == "exp_sb"])
+
+    def test_a_re_resolved_read_never_evicts_an_exposed_period(self):
+        # Periods 0 and 1 are exposed (store-42). store-43 is set; the
+        # override discards lookups at +3H+1 and +2H+9 and returns its
+        # +2H+7 lookup, which is re-resolved for its cluster. Periods 1 and
+        # 2 are retained, and a later read in period 1 serves its exposed
+        # arm and publishes nothing new.
+        class Discard(Context):
+            armed = False
+
+            def get_assignment(self, name, exposed_at=None):
+                if name == "exp_sb" and self.armed:
+                    super().get_assignment(name,
+                                           exposed_at=ANCHOR + 3 * HOUR + 1)
+                    super().get_assignment(name,
+                                           exposed_at=ANCHOR + 2 * HOUR + 9)
+                    return super().get_assignment(
+                        name, exposed_at=ANCHOR + 2 * HOUR + 7)
+                return super().get_assignment(name, exposed_at)
+
+        self.client.published.clear()
+        self.clock.now = ANCHOR
+        context = self.subclass_context(Discard, [switchback()])
+        context.set_attribute(CLUSTER_PATH, "store-42")
+        self.clock.now = ANCHOR + 5
+        context.get_treatment("exp_sb")
+        self.clock.now = ANCHOR + HOUR + 5
+        period1 = context.get_treatment("exp_sb")
+        self.clock.now = ANCHOR + 2 * HOUR + 8
+        context.set_attribute(CLUSTER_PATH, "store-43")
+        context.armed = True
+        self.clock.now = ANCHOR + 2 * HOUR + 20
+        context.get_treatment("exp_sb")
+        self.assertEqual({1, 2}, context._switchback_epochs["exp_sb"].periods)
+        published = [(e[3], e[4]) for e in
+                     self.published_exposures(context)]
+        context.armed = False
+        self.clock.now = ANCHOR + HOUR + 10
+        self.assertEqual(period1, context.get_treatment("exp_sb"))
+        self.assertEqual([], self.published_exposures(context))
+        self.assertEqual(3, len(published))
+
+    def test_a_concurrent_read_never_evicts_for_a_pending_lookup(self):
+        # Thread A's override looks up period 3 and waits before returning
+        # its period-2 lookup. Meanwhile thread B reads period 2 plainly.
+        # Exposed period 1 must survive B's trim: A's period 3 is still
+        # provisional, and A discards it.
+        import threading
+
+        looked_up = threading.Event()
+        release = threading.Event()
+
+        class Pausing(Context):
+            def get_assignment(self, name, exposed_at=None):
+                if name == "exp_sb" and \
+                        threading.current_thread().name == "A":
+                    super().get_assignment(name,
+                                           exposed_at=ANCHOR + 3 * HOUR + 1)
+                    looked_up.set()
+                    release.wait(10)
+                    return super().get_assignment(
+                        name, exposed_at=ANCHOR + 2 * HOUR + 7)
+                return super().get_assignment(name, exposed_at)
+
+        self.client.published.clear()
+        self.clock.now = ANCHOR + 5
+        context = self.subclass_context(Pausing, [switchback()])
+        context.get_treatment("exp_sb")
+        self.clock.now = ANCHOR + HOUR + 5
+        period1 = context.get_treatment("exp_sb")
+        self.clock.now = ANCHOR + 2 * HOUR + 5
+        thread = threading.Thread(
+            target=lambda: context.get_treatment("exp_sb"), name="A")
+        thread.start()
+        self.assertTrue(looked_up.wait(10))
+        Context.get_treatment(context, "exp_sb")
+        release.set()
+        thread.join(10)
+        self.assertIn(1, context._switchback_epochs["exp_sb"].periods)
+        self.published_exposures(context)
+        self.clock.now = ANCHOR + HOUR + 10
+        self.assertEqual(period1, context.get_treatment("exp_sb"))
+        self.assertEqual([], self.published_exposures(context))
+
+    def test_a_raising_handed_off_treatment_keeps_none_of_its_lookups(self):
+        # get_treatment's own scoped path (exp_sb not routed by name): the
+        # override looks up period 1 and raises. Period 1 is not retained.
+        from sdk.context import _switchback_slot_key
+
+        class Raising(Context):
+            def get_assignment(self, name, exposed_at=None):
+                if name == "exp_sb":
+                    super().get_assignment(name, exposed_at=ANCHOR + HOUR + 9)
+                    raise RuntimeError("raise")
+                return super().get_assignment(name, exposed_at)
+
+        self.clock.now = ANCHOR + 20
+        context = self.subclass_context(Raising, [switchback()])
+        context._switchback_names = frozenset()
+        with self.assertRaises(RuntimeError):
+            context.get_treatment("exp_sb")
+        self.assertNotIn(_switchback_slot_key("exp_sb", 1),
+                         context.assignment_cache)
+
+    def test_a_re_resolved_slot_waits_for_the_read_to_trim(self):
+        # Periods 0 and 1 are retained (not exposed: peeks). store-43 is set;
+        # the override discards a +3H+1 lookup and returns its +2H+7 lookup
+        # after a +2H+9 one, so +2H+7 is re-resolved. While the re-resolved
+        # install is made, the +3H+1 install is still provisional: it is not
+        # counted, so period 1 survives the read and period 3 does not.
+        class Discard(Context):
+            armed = False
+
+            def get_assignment(self, name, exposed_at=None):
+                if name == "exp_sb" and self.armed:
+                    super().get_assignment(name,
+                                           exposed_at=ANCHOR + 3 * HOUR + 1)
+                    super().get_assignment(name,
+                                           exposed_at=ANCHOR + 2 * HOUR + 9)
+                    return super().get_assignment(
+                        name, exposed_at=ANCHOR + 2 * HOUR + 7)
+                return super().get_assignment(name, exposed_at)
+
+        self.clock.now = ANCHOR
+        context = self.subclass_context(Discard, [switchback()])
+        context.set_attribute(CLUSTER_PATH, "store-42")
+        self.clock.now = ANCHOR + 5
+        context.peek_treatment("exp_sb")
+        self.clock.now = ANCHOR + HOUR + 5
+        context.peek_treatment("exp_sb")
+        self.clock.now = ANCHOR + 2 * HOUR + 8
+        context.set_attribute(CLUSTER_PATH, "store-43")
+        context.armed = True
+        observed = []
+        trim = context._trim_switchback_periods
+
+        def watch(name, keep):
+            epoch = context._switchback_epochs[name]
+            observed.append((sorted(epoch.periods), sorted(epoch.pending)))
+            return trim(name, keep)
+
+        context._trim_switchback_periods = watch
+        self.clock.now = ANCHOR + 2 * HOUR + 20
+        context.get_treatment("exp_sb")
+        self.assertEqual({1, 2}, context._switchback_epochs["exp_sb"].periods)
+        for periods, pending in observed:
+            self.assertEqual([], pending, observed)
+
 
 class DegradedDefinitionDiagnosticTest(SwitchbackTestCase):
     def warnings_for(self, *definitions):

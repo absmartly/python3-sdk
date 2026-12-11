@@ -47,8 +47,6 @@ class SwitchbackTestCase(SwitchbackFixture, unittest.TestCase):
         self.set_up_fixture()
 
     def subclass_context(self, cls, experiments, **kwargs):
-        # A context of a Context subclass (a customer override), built like
-        # create_context.
         plain = self.create_context(experiments, **kwargs)
         context = cls.__new__(cls)
         context.__dict__.update(plain.__dict__)
@@ -61,6 +59,29 @@ class SwitchbackTestCase(SwitchbackFixture, unittest.TestCase):
         period = experiment.switchback.period(self.clock.now)
         return context.assignment_cache.get(
             name if period is None else (name, period))
+
+    def walk_readings(self, cls, experiments, api, *args,
+                      first=(ANCHOR + 5,)):
+        # Reads the clock at `first` in turn and at +H+7 after them; returns
+        # the read's result, the readings taken and what it published.
+        self.client.published.clear()
+        self.clock.now = ANCHOR + 5
+        context = self.subclass_context(cls, experiments)
+        readings = []
+        times = iter(first)
+
+        def millis():
+            value = next(times, ANCHOR + HOUR + 7)
+            readings.append(value)
+            return value
+
+        self.clock.millis = millis
+        try:
+            value = getattr(context, api)(*args)
+        finally:
+            del self.clock.millis
+        return value, readings, [(e[1], e[3], e[4]) for e in
+                                 self.published_exposures(context)]
 
 
 class ContextSwitchbackTest(SwitchbackTestCase):
@@ -1562,7 +1583,7 @@ class SwitchbackConcurrencyTest(SwitchbackTestCase):
         self.assertEqual(1, context.get_pending_count())
 
 
-class JervasionRoundOneTest(SwitchbackTestCase):
+class SwitchbackRefreshAndPathTest(SwitchbackTestCase):
 
     def test_unit_to_switchback_refresh_between_routing_and_assignment(self):
         # A refresh installs a switchback after get_assignment routed the
@@ -1719,7 +1740,7 @@ class JervasionRoundOneTest(SwitchbackTestCase):
         self.assertEqual(2, context.get_pending_count())
 
 
-class JervasionRoundTwoTest(SwitchbackTestCase):
+class SwitchbackHandoffTimingTest(SwitchbackTestCase):
 
     def test_eligible_handoff_keeps_the_requested_period_time(self):
         context = self.create_context([unit_twin(1, "exp_sb")])
@@ -2569,7 +2590,7 @@ class JervasionRoundTwoTest(SwitchbackTestCase):
             1, "exp_sb", EXPECTED_2_ARMS[0], ANCHOR + 10))
 
 
-class GatePassSixTest(SwitchbackTestCase):
+class SwitchbackEpochAndKeyTest(SwitchbackTestCase):
 
     def test_renaming_a_linked_unit_type_is_a_new_epoch(self):
         # Same path, another unit type: only the map key changes.
@@ -2828,7 +2849,7 @@ class NoSwitchbackCostTest(SwitchbackTestCase):
         self.assertEqual(EXPECTED_2_ARMS[0], context.get_treatment("exp_sb"))
 
 
-class SdkReviewD06faddTest(SwitchbackTestCase):
+class SwitchbackReentrancyTest(SwitchbackTestCase):
     """Released contracts the unit-path routing must keep (sdk-review on
     d06fadd)."""
 
@@ -2934,7 +2955,7 @@ class SdkReviewD06faddTest(SwitchbackTestCase):
         self.assertIn("_switchback_read", vars(switchbacks))
 
 
-class SdkReviewFd6bfdaTest(SwitchbackTestCase):
+class SwitchbackRoutingStallTest(SwitchbackTestCase):
     """Contracts measured unpinned by the sdk-review on fd6bfda."""
 
     def test_historic_exposure_after_a_switchback_became_a_unit(self):
@@ -3088,7 +3109,7 @@ class SdkReviewFd6bfdaTest(SwitchbackTestCase):
                                         self.published_exposures(context)])
 
 
-class JervasionRound7Test(SwitchbackTestCase):
+class SwitchbackHookAndNestedReadTest(SwitchbackTestCase):
     """Jervasion round 7 and CodeRabbit on 586312b."""
 
     def test_override_fill_never_serves_a_unit_slot_for_a_switchback(self):
@@ -3356,7 +3377,7 @@ class JervasionRound7Test(SwitchbackTestCase):
         self.assertEqual(0, context.peek_treatment("exp_sb"))
 
 
-class Review86c9a79Test(SwitchbackTestCase):
+class SwitchbackOverrideAndHookTest(SwitchbackTestCase):
     def test_all_read_apis_consult_a_switchback_assignment_override(self):
         import copy
         from sdk.context import Context
@@ -3527,7 +3548,7 @@ class Review86c9a79Test(SwitchbackTestCase):
                           self.published_exposures(context)])
 
 
-class ReviewA158ab9Test(SwitchbackTestCase):
+class SwitchbackOverrideConventionTest(SwitchbackTestCase):
     def test_keyword_compatible_overrides_keep_the_released_convention(self):
         # 0.4.0 called get_assignment(name) in variable walks and
         # get_assignment(name, exposed_at=...) in treatment reads, so an
@@ -3588,7 +3609,7 @@ class ReviewA158ab9Test(SwitchbackTestCase):
         self.assertEqual([], calls)
 
 
-class Review28ef43aTest(SwitchbackTestCase):
+class SwitchbackSlotStateTest(SwitchbackTestCase):
     def test_treatment_passes_exposed_at_to_a_required_parameter(self):
         # 0.4.0's get_treatment always called get_assignment(name,
         # exposed_at=exposed_at), None included: an override requiring the
@@ -3759,7 +3780,7 @@ class Review28ef43aTest(SwitchbackTestCase):
             "exp_sb", exposed_at=ANCHOR + HOUR - 0.5))
 
 
-class Review54c09b4Test(SwitchbackTestCase):
+class SwitchbackOverrideTimingTest(SwitchbackTestCase):
     def test_subclass_peek_on_unit_experiment_makes_no_switchback_state(self):
         # A peek through a get_assignment override keeps 0.4.0's path for a
         # unit experiment: no switchback state, no timing scope.
@@ -3992,7 +4013,7 @@ class Review54c09b4Test(SwitchbackTestCase):
                           self.published_exposures(context)])
 
 
-class Review4f75b16Test(SwitchbackTestCase):
+class SwitchbackSlotReplacementTest(SwitchbackTestCase):
     def test_a_same_period_replacement_keeps_the_returned_slots_time(self):
         # Strict audience. The override resolves arm-1's slot (gold) at +7,
         # sets tier=silver at +800, resolves the replacement slot (strict
@@ -4092,7 +4113,7 @@ class Review4f75b16Test(SwitchbackTestCase):
                               self.published_exposures(context)], copying)
 
 
-class ReviewD9d2323Test(SwitchbackTestCase):
+class SwitchbackHandoffExplicitTimeTest(SwitchbackTestCase):
     def test_a_handed_off_candidates_explicit_time_is_its_exposure_time(self):
         # exp_sb is routed as a unit (a refresh made it a switchback) and
         # the override pins it at +7: it wins the key and is exposed at
@@ -4198,7 +4219,7 @@ class ReviewD9d2323Test(SwitchbackTestCase):
                           self.published_exposures(context)])
 
 
-class Review6282e33Test(SwitchbackTestCase):
+class SwitchbackScopedCopyTest(SwitchbackTestCase):
     def test_a_copy_keeps_its_scoped_time_across_other_lookups(self):
         import copy
         from sdk.context import Context
@@ -4340,7 +4361,7 @@ class Review6282e33Test(SwitchbackTestCase):
                           self.published_exposures(context)])
 
 
-class Review539c735Test(SwitchbackTestCase):
+class DirectQueueTimingTest(SwitchbackTestCase):
     def test_unit_queue_reads_the_clock_under_the_event_lock(self):
         context = self.create_context([unit_twin()])
         context.get_assignment("exp_unit")
@@ -4608,7 +4629,7 @@ class AssignmentCopyVariableHandoffTest(SwitchbackTestCase):
                           self.published_exposures(context)])
 
 
-class Review965b4f3Test(SwitchbackTestCase):
+class TreatmentRetryResolutionTest(SwitchbackTestCase):
     def test_a_treatment_retry_after_a_refresh_exposes_at_its_resolution(self):
         # The first unit attempt is retired by set_unit and a refresh makes
         # the name a switchback; the retry resolves it at HOUR-1 and exposes
@@ -4716,7 +4737,7 @@ class Review965b4f3Test(SwitchbackTestCase):
                           self.published_exposures(context)])
 
 
-class Review2849a31Test(SwitchbackTestCase):
+class RetryAndDirectQueueTest(SwitchbackTestCase):
     def test_a_retry_keeps_its_lookup_across_a_nested_read(self):
         # The first unit attempt is retired by set_unit. The retry's own
         # get_assignment refreshes exp_sb into a switchback and looks it up
@@ -4799,7 +4820,7 @@ class Review2849a31Test(SwitchbackTestCase):
                 self.assertEqual(0, context.get_pending_count())
 
 
-class ReviewA16439aTest(SwitchbackTestCase):
+class ForwardedViewTest(SwitchbackTestCase):
     def forwarding_context(self, retime=None):
         # A queue_exposure override that refreshes exp_sb to a unit
         # definition and then forwards the SDK's view, unchanged or with
@@ -4966,7 +4987,7 @@ class SwitchbackHookScopeTest(SwitchbackTestCase):
         self.assertEqual([], self.published_exposures(context))
 
 
-class ReviewE041aedTest(SwitchbackTestCase):
+class ForwardedViewAttributionTest(SwitchbackTestCase):
     def test_forwarding_survives_an_unrelated_unit_added_by_the_hook(self):
         # The hook adds a unit no cluster source links, then refreshes
         # exp_sb to a unit definition and forwards its view unchanged: the
@@ -5057,7 +5078,7 @@ class ReviewE041aedTest(SwitchbackTestCase):
                                   self.published_exposures(context)])
 
 
-class Review2a819b9Test(SwitchbackTestCase):
+class LegacyForwardingTest(SwitchbackTestCase):
     def legacy_forwarding_context(self, add_unit, replace_definition=False,
                                   *, peek=True):
         # Legacy path (no cluster map), no store_id, an override to arm 1.
@@ -5425,7 +5446,7 @@ class RedirectedSwitchbackTimingTest(SwitchbackTestCase):
                                   self.published_exposures(context)])
 
 
-class ReviewBf685eaTest(SwitchbackTestCase):
+class NestedPeekAndRedirectTest(SwitchbackTestCase):
     SHAPES = None
 
     def shapes(self):
@@ -5628,7 +5649,7 @@ class ScopedOverrideRouteTest(SwitchbackTestCase):
                           self.published_exposures(context)])
 
 
-class Review9f5cf96Test(SwitchbackTestCase):
+class OverrideCallingConventionTest(SwitchbackTestCase):
     def test_a_retry_keeps_the_outer_lookup_over_a_nested_peek(self):
         # The override for outer looks exp_sb up at +7 and peeks the
         # ordinary alias, whose override looks the same slot up at +9. The
@@ -5976,7 +5997,7 @@ class RetryReResolveTest(SwitchbackTestCase):
                           if e[1] == "exp_sb"])
 
 
-class ReviewE4e82faTest(SwitchbackTestCase):
+class ScopedWalkCandidateTest(SwitchbackTestCase):
     def test_a_walk_candidate_keeps_its_own_lookup_explicitness(self):
         # The override for exp_unit looks the strict exp_strict up at an
         # explicit +HOUR+7 (a mismatch, so it does not win the key) and then
@@ -6159,7 +6180,7 @@ class ReviewE4e82faTest(SwitchbackTestCase):
         self.assertEqual([0] * len(depths), depths)
 
 
-class Review4636365Test(SwitchbackTestCase):
+class WalkExplicitnessTest(SwitchbackTestCase):
     ARMS = [{"name": "A", "config": None}, {"name": "B", "config": None}]
 
     def strict_context(self, cls):
@@ -6405,7 +6426,7 @@ class Review4636365Test(SwitchbackTestCase):
                           self.published_exposures(context)])
 
 
-class Review4264ab3Test(SwitchbackTestCase):
+class WalkReadingTest(SwitchbackTestCase):
     def test_a_walk_redirect_inherits_the_walks_reading(self):
         # exp_strict (id 1) is a strict-mismatch switchback the walk visits
         # first, which reads the clock at +5. exp_unit's override then
@@ -6430,34 +6451,19 @@ class Review4264ab3Test(SwitchbackTestCase):
                                 "exp_sb3", exposed_at=pinned))
                         return super().get_assignment(name, exposed_at)
 
-                self.client.published.clear()
-                self.clock.now = ANCHOR + 5
-                context = self.subclass_context(Redirect, [
-                    switchback(1, "exp_strict", audienceStrict=True,
-                               audience=STRICT_GOLD_AUDIENCE),
-                    unit_twin(2, "exp_unit"), switchback(3, "exp_sb3")])
-                readings = []
-                times = iter([ANCHOR + 5])
-
-                def millis(times=times, readings=readings):
-                    value = next(times, ANCHOR + HOUR + 7)
-                    readings.append(value)
-                    return value
-
-                self.clock.millis = millis
-                try:
-                    value = getattr(context, api)("sb.arm", -1)
-                finally:
-                    del self.clock.millis
+                value, readings, published = self.walk_readings(
+                    Redirect, [
+                        switchback(1, "exp_strict", audienceStrict=True,
+                                   audience=STRICT_GOLD_AUDIENCE),
+                        unit_twin(2, "exp_unit"), switchback(3, "exp_sb3")],
+                    api, "sb.arm", -1)
                 at = ANCHOR + 5 if pinned is None else pinned
                 arm = EXPECTED_2_ARMS[0 if pinned is None else 1]
                 self.assertEqual(arm, value)
                 self.assertEqual([ANCHOR + 5], readings)
                 expected = [] if api.startswith("peek") else \
                     [("exp_sb3", arm, at)]
-                self.assertEqual(expected,
-                                 [(e[1], e[3], e[4]) for e in
-                                  self.published_exposures(context)])
+                self.assertEqual(expected, published)
 
     def test_a_walk_override_reads_the_clock_once_for_its_lookups(self):
         # exp_unit, the walk's first candidate, has an override that looks
@@ -6482,29 +6488,6 @@ class Review4264ab3Test(SwitchbackTestCase):
                 expected = [] if api.startswith("peek") else \
                     [("exp_sb3", EXPECTED_2_ARMS[0], ANCHOR + 5)]
                 self.assertEqual(expected, published)
-
-    def walk_readings(self, cls, experiments, api, *args,
-                      first=(ANCHOR + 5,)):
-        # Reads the clock at `first` in turn and at +H+7 after them; returns
-        # the read's result, the readings taken and what it published.
-        self.client.published.clear()
-        self.clock.now = ANCHOR + 5
-        context = self.subclass_context(cls, experiments)
-        readings = []
-        times = iter(first)
-
-        def millis():
-            value = next(times, ANCHOR + HOUR + 7)
-            readings.append(value)
-            return value
-
-        self.clock.millis = millis
-        try:
-            value = getattr(context, api)(*args)
-        finally:
-            del self.clock.millis
-        return value, readings, [(e[1], e[3], e[4]) for e in
-                                 self.published_exposures(context)]
 
     def test_a_losing_candidates_side_lookup_sets_the_walks_reading(self):
         # exp_unit's override looks exp_sb up untimed, then returns exp_unit,
@@ -6581,9 +6564,8 @@ class Review4264ab3Test(SwitchbackTestCase):
                     published)
 
     def test_a_peek_reads_the_clock_for_each_untimed_lookup(self):
-        # Pins the current non-walk behaviour: a peek whose override looks
-        # its own switchback up twice untimed reads the clock for each, and
-        # serves the second lookup.
+        # A peek whose override looks its own switchback up twice untimed
+        # reads the clock for each, and serves the second lookup.
         class Twice(Context):
             def get_assignment(self, name, exposed_at=None):
                 if name == "exp_sb":
@@ -6675,7 +6657,7 @@ class Review4264ab3Test(SwitchbackTestCase):
                           self.published_exposures(context)])
 
     def test_a_later_redirect_stays_on_the_walks_clock(self):
-        # Jervasion's shape: sb.arm's candidates are a strict switchback
+        # sb.arm's candidates are a strict switchback
         # that loses (it reads the walk's clock at HOUR-1), an ordinary
         # alias, and target. The alias override returns target untimed
         # after the clock moved to HOUR: target is served and exposed at
@@ -6809,8 +6791,8 @@ class Review4264ab3Test(SwitchbackTestCase):
     def test_a_first_install_read_ignores_an_explicit_relookup(self):
         # The override's first call installs exp_sb, takes its slot (+5),
         # then looks exp_sb up again at an explicit +2H+9 and returns the
-        # first slot. The narrowed first-install contract (Q6): the read has
-        # no timing scope, so the relookup's other slot replaced the
+        # first slot. A read that installs the first switchback has no timing
+        # scope, so the relookup's other slot replaced the
         # handoff and the returned one is resolved again (the override is
         # called again) at one new reading (+H+7, period 1), which serves
         # and stamps the one exposure. The discarded +2H+9 is never
@@ -6998,8 +6980,8 @@ class Review4264ab3Test(SwitchbackTestCase):
         # With exp_sb a switchback before the read, a native copy keeps its
         # own lookup (+7); the slot and a wrapper use the slot's latest
         # (+9). When the override's first call installs exp_sb, the read has
-        # no timing scope, so every shape follows that latest lookup (+9):
-        # the narrowed first-install contract (Q6). Each is exposed once,
+        # no timing scope, so every shape follows that latest lookup (+9).
+        # Each is exposed once,
         # with one override call, at the time that served it.
         import copy
         from types import SimpleNamespace
@@ -7042,7 +7024,7 @@ class Review4264ab3Test(SwitchbackTestCase):
         # own read: the walk reads the clock itself for target (+H+7,
         # period 1). When alias's first call installs them, the read has no
         # timing scope, so the walk takes the peek's reading (+5, period 0)
-        # for target: the narrowed first-install contract (Q6). Either way
+        # for target. Either way
         # one reading serves the arm and stamps its exposure.
         test = self
         arms = [{"name": "A", "config": None}, {"name": "B", "config": None}]
@@ -7231,6 +7213,147 @@ class Review4264ab3Test(SwitchbackTestCase):
                         [] if api.startswith("peek") else
                         [("target", EXPECTED_2_ARMS[1], ANCHOR + HOUR + 7)],
                         published)
+
+
+class DiscardedLookupTest(SwitchbackTestCase):
+    def test_a_discarded_lookup_leaves_no_trace(self):
+        # store-42 from the period start, store-43 from +8, both set before
+        # either lookup. The override looks exp_sb up at +9 (store-43),
+        # discards it, and returns its +7 lookup (store-42) as the slot, a
+        # copy or a wrapper. The +7 lookup is the read's one resolution:
+        # store-42's arm is served and exposed at +7. The +9 lookup neither
+        # stamps the exposure nor seeds the period's cluster.
+        import copy
+        from types import SimpleNamespace
+
+        shapes = {"slot": lambda slot: slot, "copy": copy.copy,
+                  "wrapper": lambda slot: SimpleNamespace(**vars(slot))}
+        for shape, wrap in shapes.items():
+            for api, args in (("get_treatment", ("exp_sb",)),
+                              ("get_variable_value", ("sb.arm", -1))):
+                with self.subTest(shape=shape, api=api):
+                    class Discard(Context):
+                        def get_assignment(self, name, exposed_at=None):
+                            if name == "exp_sb":
+                                super().get_assignment(
+                                    name, exposed_at=ANCHOR + 9)
+                                return wrap(super().get_assignment(
+                                    name, exposed_at=ANCHOR + 7))
+                            return super().get_assignment(name, exposed_at)
+
+                    self.client.published.clear()
+                    self.clock.now = ANCHOR
+                    context = self.subclass_context(Discard, [switchback()])
+                    context.set_attribute(CLUSTER_PATH, "store-42")
+                    self.clock.now = ANCHOR + 8
+                    context.set_attribute(CLUSTER_PATH, "store-43")
+                    self.clock.now = ANCHOR + 20
+                    expected = draw("store-42", 0, 2)
+                    self.assertNotEqual(expected, draw("store-43", 0, 2))
+                    self.assertEqual(expected, getattr(context, api)(*args))
+                    self.assertEqual(
+                        [("exp_sb", expected, ANCHOR + 7)],
+                        [(e[1], e[3], e[4]) for e in
+                         self.published_exposures(context)])
+
+    def test_a_handed_off_treatment_drops_a_discarded_seed(self):
+        # exp_sb is installed but not routed by name (as after a refresh
+        # during its first resolution), so get_treatment hands it off
+        # through its own timing scope. The override discards a +9 lookup
+        # (store-43) and returns a copy of its +7 lookup (store-42): one
+        # override call, store-42's arm served and exposed at +7.
+        import copy
+
+        calls = []
+
+        class Discard(Context):
+            def get_assignment(self, name, exposed_at=None):
+                if name == "exp_sb":
+                    calls.append(name)
+                    super().get_assignment(name, exposed_at=ANCHOR + 9)
+                    return copy.copy(super().get_assignment(
+                        name, exposed_at=ANCHOR + 7))
+                return super().get_assignment(name, exposed_at)
+
+        self.client.published.clear()
+        self.clock.now = ANCHOR
+        context = self.subclass_context(Discard, [switchback()])
+        context.set_attribute(CLUSTER_PATH, "store-42")
+        self.clock.now = ANCHOR + 8
+        context.set_attribute(CLUSTER_PATH, "store-43")
+        self.clock.now = ANCHOR + 20
+        context._switchback_names = frozenset()
+        expected = draw("store-42", 0, 2)
+        self.assertEqual(expected, context.get_treatment("exp_sb"))
+        self.assertEqual(1, len(calls))
+        self.assertEqual([("exp_sb", expected, ANCHOR + 7)],
+                         [(e[1], e[3], e[4]) for e in
+                          self.published_exposures(context)])
+
+    def test_an_exposed_seed_is_kept(self):
+        # The override exposes its +9 lookup (store-43) directly, then
+        # returns a copy of its +7 lookup (store-42). The slot is already
+        # exposed in this period, so it is not resolved again: one exposure
+        # per period slot, and the read serves the exposed arm.
+        import copy
+
+        class ExposeThenReturn(Context):
+            def get_assignment(self, name, exposed_at=None):
+                if name == "exp_sb":
+                    seeded = super().get_assignment(
+                        name, exposed_at=ANCHOR + 9)
+                    self.queue_exposure(seeded)
+                    return copy.copy(super().get_assignment(
+                        name, exposed_at=ANCHOR + 7))
+                return super().get_assignment(name, exposed_at)
+
+        self.client.published.clear()
+        self.clock.now = ANCHOR
+        context = self.subclass_context(ExposeThenReturn, [switchback()])
+        context.set_attribute(CLUSTER_PATH, "store-42")
+        self.clock.now = ANCHOR + 8
+        context.set_attribute(CLUSTER_PATH, "store-43")
+        self.clock.now = ANCHOR + 20
+        exposed = draw("store-43", 0, 2)
+        self.assertEqual(exposed, context.get_treatment("exp_sb"))
+        self.assertEqual([("exp_sb", exposed, ANCHOR + 20)],
+                         [(e[1], e[3], e[4]) for e in
+                          self.published_exposures(context)])
+
+
+class DegradedDefinitionDiagnosticTest(SwitchbackTestCase):
+    def warnings_for(self, *definitions):
+        with self.assertLogs("sdk.context", level="WARNING") as logs:
+            import logging
+            logging.getLogger("sdk.context").warning("marker")
+            self.clock.now = ANCHOR + 5
+            context = self.create_context([definitions[0]])
+            for definition in definitions[1:]:
+                self.refresh_to(context, definition)
+        return [line for line in logs.output if "marker" not in line]
+
+    def test_an_unusable_field_is_named_once_without_values(self):
+        cases = (
+            ({"switchbackClusters": {UNIT_TYPE: "a..b"}},
+             "unusable switchbackClusters: serving the legacy path"),
+            ({"switchbackStartAt": ANCHOR + 1},
+             "unusable switchbackStartAt: no schedule draw"),
+            ({"switchbackPeriodMs": 0},
+             "unusable switchbackPeriodMs: no schedule draw"),
+            ({"split": [1.0]},
+             "unusable split: no schedule draw"))
+        for fields, message in cases:
+            with self.subTest(fields=sorted(fields)):
+                definition = switchback(**fields)
+                lines = self.warnings_for(definition, definition)
+                self.assertEqual(1, len(lines), lines)
+                self.assertIn("Switchback experiment 'exp_sb' has an " +
+                              message, lines[0])
+                self.assertNotIn(CLUSTER_KEY, lines[0])
+
+    def test_a_valid_or_legacy_definition_logs_nothing(self):
+        self.assertEqual([], self.warnings_for(
+            switchback(), switchback(switchbackClusters=None)))
 
 
 if __name__ == "__main__":

@@ -256,7 +256,6 @@ class SwitchbackAttributePathTest(unittest.TestCase):
                                all_ones_first_step):
             permutation = assigner.fisher_yates_permutation(3, 12345)
         self.assertEqual(sorted(permutation), [0, 1, 2])
-        # The first step (i = 2) swapped slot 2 with itself.
         self.assertEqual(2, permutation[2])
 
     def test_cyclic_or_too_deep_values_have_no_key(self):

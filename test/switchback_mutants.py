@@ -180,7 +180,6 @@ MUTANTS = [
      "            elif holdouts_by_id:",
      "                switchbacks.append(experiment_variables)\n"
      "            if holdouts_by_id:"),
-    # Precedence and exposure recording.
     # The schedule guard moved below traffic, intact: a pre-anchor traffic
     # hit is still silent, only a pre-anchor traffic miss is recorded.
     ("pre-anchor-check-after-traffic", CONTEXT,
@@ -592,7 +591,6 @@ MUTANTS = [
     ("allow-list-integer-unnormalized", SERVING,
      "            text = switchback_cluster_keys.normalize(value)\n",
      "            text = repr(float(value))\n"),
-    # Review round 7.
     ("fill-ignores-a-switchback", CONTEXT,
      "                if experiment is not None and \\\n"
      "                        experiment.switchback is not None:\n"
@@ -769,14 +767,14 @@ MUTANTS = [
      "                            candidate_at = self._resolved_time(assignment, now)\n",
      "                            pass\n"),
     ("scope-keeps-only-the-last-slot", CONTEXT,
-     "                        scope[2][assignment] = now\n",
+     "                        scope[2][assignment] = (now, exposed_at is not None)\n",
      "                        scope[2].clear()\n"
-     "                        scope[2][assignment] = now\n"),
+     "                        scope[2][assignment] = (now, exposed_at is not None)\n"),
     ("scope-keeps-first-time-per-slot", CONTEXT,
-     "                        scope[2][assignment] = now\n",
-     "                        scope[2].setdefault(assignment, now)\n"),
+     "                        scope[2][assignment] = (now, exposed_at is not None)\n",
+     "                        scope[2].setdefault(assignment, (now, exposed_at is not None))\n"),
     ('copy-does-not-capture-time', CONTEXT,
-     '                clone._copied_lookup = (scope, lookups[self],\n                                        scope[3][self])\n',
+     '                clone._copied_lookup = (scope,) + lookups[self]\n',
      '                pass\n'),
     ('copy-ignores-scope', CONTEXT,
      '    if copied is not None and (\n            copied[0] is scope or',
@@ -787,11 +785,13 @@ MUTANTS = [
      "                    if scope is not None and exposed_at is not None:\n"
      "                        # Keyed by the slot,"),
     ("queue-accepts-silent-switchback", CONTEXT,
-     "        if source.switchback_silent or self._non_finite(exposed_at):\n",
-     "        if self._non_finite(exposed_at):\n"),
+     "            elif source.switchback_silent or \\\n"
+     "                    self._non_finite(exposed_at) or \\\n",
+     "            elif self._non_finite(exposed_at) or \\\n"),
     ("queue-accepts-non-finite-switchback-time", CONTEXT,
-     "        if source.switchback_silent or self._non_finite(exposed_at):\n",
-     "        if source.switchback_silent:\n"),
+     "            elif source.switchback_silent or \\\n"
+     "                    self._non_finite(exposed_at) or \\\n",
+     "            elif source.switchback_silent or \\\n"),
     ("queue-accepts-wrong-period", CONTEXT,
      "                source._schedule.period(exposed_at) != source._period:\n",
      "                False:\n"),
@@ -962,7 +962,7 @@ MUTANTS = [
      "                                              or exposed_at is not None):\n"
      "                        # Keyed by the slot,"),
     ("untimed-redirect-inherits-the-read-time", CONTEXT,
-     "                (scope[0] == experiment_name or scope[5]):\n",
+     "                (scope[0] == experiment_name or scope[4]):\n",
      "                True:\n"),
     ('treatment-override-unscoped', CONTEXT,
      '        scoped = self._had_switchbacks and (\n            type(self) is not Context and\n            type(self).get_assignment is not Context.get_assignment or\n            "get_assignment" in self.__dict__ and self._scoped_override())\n        if scoped:\n            # _scoped_lookup, inlined',
@@ -983,8 +983,8 @@ MUTANTS = [
      '                if scoped:\n                    assignment, scoped_at, _ = self._scoped_lookup(\n',
      '                if False:\n                    assignment, scoped_at, _ = self._scoped_lookup(\n'),
     ('scoped-treatment-drops-the-keyword', CONTEXT,
-     '            try:\n                assignment = self.get_assignment(experiment_name,\n                                                 exposed_at=exposed_at)\n            finally:\n                scopes.pop()\n            scoped_at',
-     '            try:\n                assignment = self.get_assignment(experiment_name)\n            finally:\n                scopes.pop()\n            scoped_at'),
+     '            try:\n                assignment = self.get_assignment(experiment_name,\n                                                 exposed_at=exposed_at)\n            finally:\n                scopes.pop()\n            if scope[2] is None:\n                scoped_at',
+     '            try:\n                assignment = self.get_assignment(experiment_name)\n            finally:\n                scopes.pop()\n            if scope[2] is None:\n                scoped_at'),
     ("scoping-cleared-on-refresh", CONTEXT,
      "            if switchbacks:\n"
      "                self._had_switchbacks = True\n",
@@ -1014,33 +1014,33 @@ MUTANTS = [
      "    if scopes:\n        # A slot first looked up by a nested read",
      "    if False:\n        # A slot first looked up by a nested read"),
     ("nested-copy-scopes-not-matched", CONTEXT,
-     "            copied[0] is scope or scope[4] is not None and\n",
+     "            copied[0] is scope or scope[3] is not None and\n",
      "            copied[0] is scope or False and\n"),
     ("copy-explicitness-dropped", CONTEXT,
      "        return copied[1], copied[2]\n    # A non-native",
      "        return copied[1], False\n    # A non-native"),
     ("untimed-lookup-recorded-explicit", CONTEXT,
-     "                        scope[3][assignment] = exposed_at is not None\n",
-     "                        scope[3][assignment] = True\n"),
+     "                        scope[2][assignment] = (now, exposed_at is not None)\n",
+     "                        scope[2][assignment] = (now, True)\n"),
     ("deep-nested-scopes-not-merged", CONTEXT,
-     "        if scope[4] is not None:\n            parent[4].extend(scope[4])\n",
+     "        if scope[3] is not None:\n            parent[3].extend(scope[3])\n",
      ""),
     ("nested-explicitness-not-merged", CONTEXT,
-     "                parent[3][slot] = scope[3][slot]\n",
-     "                parent[3][slot] = False\n"),
+     "                parent[2][slot] = lookup\n",
+     "                parent[2][slot] = (lookup[0], False)\n"),
     ("nested-lookup-merged-explicit", CONTEXT,
-     "                parent[3][slot] = scope[3][slot]\n",
-     "                parent[3][slot] = True\n"),
+     "                parent[2][slot] = lookup\n",
+     "                parent[2][slot] = (lookup[0], True)\n"),
     ("copy-lookup-made-explicit", CONTEXT,
      "        return copied[1], copied[2]\n    # A non-native",
      "        return copied[1], True\n    # A non-native"),
     ("nested-lookup-overrides-own-explicitness", CONTEXT,
      "            if slot not in parent[2]:\n"
-     "                parent[2][slot] = at\n"
-     "                parent[3][slot] = scope[3][slot]\n",
+     "                parent[2][slot] = lookup\n",
      "            if slot not in parent[2]:\n"
-     "                parent[2][slot] = at\n"
-     "            parent[3][slot] = scope[3][slot]\n"),
+     "                parent[2][slot] = lookup\n"
+     "            else:\n"
+     "                parent[2][slot] = (parent[2][slot][0], lookup[1])\n"),
     ("retry-drops-the-keyword-convention", CONTEXT,
      "experiment_name, exposed_at, None, treatment=True)\n",
      "experiment_name, exposed_at, None, treatment=False)\n"),
@@ -1085,7 +1085,7 @@ MUTANTS = [
      "                return self._variable_value(key, default_value, expose,\n"
      "                                            attempt + 1, offered, None)\n"),
     ("walk-redirect-reads-the-clock", CONTEXT,
-     "                (scope[0] == experiment_name or scope[5]):\n",
+     "                (scope[0] == experiment_name or scope[4]):\n",
      "                scope[0] == experiment_name:\n"),
     ("walk-first-reading-not-shared", CONTEXT,
      "                        scope[1] = now\n",
@@ -1097,12 +1097,12 @@ MUTANTS = [
      "                    now = self._switchback_read.walk_now\n",
      "                    pass\n"),
     ("walk-shares-an-explicit-time", CONTEXT,
-     "                    if scope is not None and scope[5] and \\\n"
+     "                    if scope is not None and scope[4] and \\\n"
      "                            exposed_at is None:\n",
-     "                    if scope is not None and scope[5]:\n"),
+     "                    if scope is not None and scope[4]:\n"),
     ("treatment-scope-is-walk", CONTEXT,
-     "            scope = [experiment_name, None, None, None, None, False]\n",
-     "            scope = [experiment_name, None, None, None, None, True]\n"),
+     "            scope = [experiment_name, None, None, None, False, None]\n",
+     "            scope = [experiment_name, None, None, None, True, None]\n"),
     ("read-time-of-any-slot", CONTEXT,
      "        if read.slot is not _switchback_slot(assignment):\n",
      "        if read.slot is None:\n"),
@@ -1144,6 +1144,28 @@ MUTANTS = [
      "                            now = handed\n"
      "                        candidate_at = now if now is not None "
      "else handed\n"),
+    ("discarded-lookup-seeds-the-period", CONTEXT,
+     "        seeded_at = seeds.get(slot.switchback_serving)\n",
+     "        seeded_at = None\n"),
+    ("discarded-seed-not-recorded", CONTEXT,
+     "                    scope[5][cached_serving] = now\n",
+     "                    pass\n"),
+    ("discarded-seed-unseeded-after-exposure", CONTEXT,
+     "            if slot.exposed.value:\n"
+     "                return assignment\n"
+     "            key = _switchback_slot_key(slot.name, slot._period)\n",
+     "            key = _switchback_slot_key(slot.name, slot._period)\n"),
+    ("treatment-keeps-a-discarded-seed", CONTEXT,
+     "                assignment = self._unseed_discarded(scope, assignment,\n"
+     "                                                    scoped_at)\n",
+     ""),
+    ("degraded-definition-not-reported", CONTEXT,
+     "                    _warn_degraded_switchback(experiment_variables.data,\n"
+     "                                              switchback)\n",
+     ""),
+    ("degraded-legacy-map-reported", CONTEXT,
+     "    if getattr(experiment, \"switchbackClusters\", None) is None or \\\n",
+     "    if False or \\\n"),
     ("discarded-explicit-relookup-time", CONTEXT,
      "            if resolved_at is None:\n"
      "                return self._switchback_treatment(experiment_name,\n"

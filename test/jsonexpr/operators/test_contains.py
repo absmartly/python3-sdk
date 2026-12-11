@@ -19,10 +19,8 @@ VARS = {
 # reproduce exactly. A list matches by evaluator.compare, a string haystack
 # by substring, a map haystack by key; anything else is null.
 CASES = [
-    # The cases test_in.py checks.
     ("y", "f", False),
     (0, 1, None),
-    # Lists.
     ([1, 2, 3], 2, True),
     ([1, 2, 3], 4, False),
     ([1, 2, 3], "2", True),
@@ -35,7 +33,6 @@ CASES = [
     ([[1]], [1], True),
     ([{"z": 2}], {"z": 2}, True),
     (["abc"], "b", False),
-    # String haystacks.
     ("abcdef", "cde", True),
     ("abcdef", "xyz", False),
     ("abcdef", "", True),
@@ -45,14 +42,12 @@ CASES = [
     ("abcdef", None, False),
     ("", "", True),
     ("", "a", False),
-    # Map haystacks.
     ({"x": 1, "0": 2}, "x", True),
     ({"x": 1, "0": 2}, "y", False),
     ({"x": 1, "0": 2}, 0, True),
     ({"x": 1}, 1, False),
     ({"x": 1}, None, False),
     ({}, "x", False),
-    # Neither a list, a string nor a map.
     (None, 1, None),
     (None, None, None),
     (1, 1, None),

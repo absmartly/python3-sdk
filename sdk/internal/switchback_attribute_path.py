@@ -69,7 +69,6 @@ class SwitchbackAttributePath:
         if root_value is None:
             return None
         if type(root_value) in (str, bool, int):
-            # Each of these decodes back to an equal value of the same type.
             decoded = root_value
         else:
             try:

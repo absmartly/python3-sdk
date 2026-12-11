@@ -32,6 +32,9 @@ class JsonExpr:
         "null": NullOperator(),
         "not": NotOperator(),
         "in": InOperator(),
+        # An alias of `in` (haystack first, then needle), so the app can
+        # start sending `contains`.
+        "contains": InOperator(),
         "match": MatchOperator(),
         "eq": EqualsOperator(),
         "gt": GreaterThanOperator(),

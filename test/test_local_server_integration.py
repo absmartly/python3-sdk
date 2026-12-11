@@ -124,6 +124,37 @@ class LocalServerIntegrationTest(unittest.TestCase):
 
         context.close()
 
+    def test_caller_nulls_reach_the_wire_and_null_fields_do_not(self):
+        # A real PUT /context: nulls inside attribute values and goal
+        # properties are sent as given; a goal without properties and an
+        # attribute whose whole value is None carry no such field.
+        sdk = ABsmartly.create(
+            endpoint=self.base_url,
+            api_key="test-api-key",
+            application="website",
+            environment="dev",
+        )
+        context_config = ContextConfig()
+        context_config.units = {"user_id": "123456789"}
+        context = sdk.create_context(context_config)
+        context.wait_until_ready()
+        context.set_attribute("profile", {"city": None, "tags": [None, "a"]})
+        context.set_attribute("cleared", None)
+        context.track("purchase", {"amount": None, "order": {"coupon": None}})
+        context.track("signup", None)
+        context.publish()
+
+        body = [r for r in RECORDED if r["method"] == "PUT"][0]["body"]
+        attributes = {a["name"]: a for a in body["attributes"]}
+        self.assertEqual({"city": None, "tags": [None, "a"]},
+                         attributes["profile"]["value"])
+        self.assertNotIn("value", attributes["cleared"])
+        goals = {g["name"]: g for g in body["goals"]}
+        self.assertEqual({"amount": None, "order": {"coupon": None}},
+                         goals["purchase"]["properties"])
+        self.assertNotIn("properties", goals["signup"])
+        context.close()
+
     def test_holdouts_over_real_get_and_put(self):
         # session_id e791e240... is in arm 0 (held out) of a [0.1, 0.9]
         # holdout with seeds 13/111, and in variant 1 of the experiments.
@@ -163,6 +194,136 @@ class LocalServerIntegrationTest(unittest.TestCase):
         self.assertEqual(
             [(11, "holdout_a", 0, True), (2, "exp_plain", 1, True)],
             [(e["id"], e["name"], e["variant"], e["assigned"])
+             for e in body["exposures"]])
+        context.close()
+
+    def test_switchback_exposure_time_over_real_put(self):
+        # A read just before a period boundary publishes the time that chose
+        # the period, even when the clock has crossed the boundary by the
+        # time the exposure is queued.
+        hour = 3_600_000
+        anchor = 1_767_225_600_000
+
+        class Clock:
+            def __init__(self):
+                self.reads = [anchor + hour - 1]
+
+            def millis(self):
+                return self.reads.pop(0) if self.reads else anchor + hour
+
+        experiment = {
+            "id": 7, "name": "exp_sb", "iteration": 1, "unitType": "store_id",
+            "seedHi": -5, "seedLo": -7, "split": [0.5, 0.5],
+            "trafficSeedHi": 1, "trafficSeedLo": 2, "trafficSplit": [0, 1],
+            "fullOnVariant": 0, "applications": [{"name": "website"}],
+            "variants": [{"name": "A", "config": None},
+                         {"name": "B", "config": None}],
+            "audienceStrict": False, "audience": None,
+            "randomizationType": "switchback",
+            "switchbackClusters": {"store_id": "store_key"},
+            "switchbackStartAt": anchor, "switchbackPeriodMs": hour,
+        }
+        CONTEXT["experiments"] = [experiment]
+        sdk = ABsmartly.create(endpoint=self.base_url, api_key="test-api-key",
+                               application="website", environment="dev")
+        config = ContextConfig()
+        config.units = {"store_id": "e791e240fcd3df7d238cfc285f475e8152fcc0ec"}
+        context = sdk.create_context(config)
+        context.wait_until_ready()
+        clock = Clock()
+        context.clock = clock
+        clock.reads = [anchor]
+        context.set_attribute("store_key", "store-42")
+        clock.reads = [anchor + hour - 1]
+        # Period 0 of "store-42" under seed (-5, -7) draws 0, period 1 draws 1.
+        self.assertEqual(0, context.get_treatment("exp_sb"))
+        context.publish()
+
+        body = [r for r in RECORDED if r["method"] == "PUT"][0]["body"]
+        self.assertEqual(
+            [(7, "exp_sb", "store_id", 0, anchor + hour - 1)],
+            [(e["id"], e["name"], e["unit"], e["variant"], e["exposedAt"])
+             for e in body["exposures"]])
+        context.close()
+
+    def test_switchback_periods_over_real_get_and_put(self):
+        # A switchback payload received over GET is served per period: the
+        # same store reads arm 0 in period 0 and arm 1 in period 1, and both
+        # are published. A unit experiment would stay on one arm.
+        hour = 3_600_000
+        anchor = 1_767_225_600_000
+        CONTEXT["experiments"] = [{
+            "id": 7, "name": "exp_sb", "iteration": 1, "unitType": "store_id",
+            "seedHi": -5, "seedLo": -7, "split": [0.5, 0.5],
+            "trafficSeedHi": 1, "trafficSeedLo": 2, "trafficSplit": [0, 1],
+            "fullOnVariant": 0, "applications": [{"name": "website"}],
+            "variants": [{"name": "A", "config": None},
+                         {"name": "B", "config": None}],
+            "audienceStrict": False, "audience": None,
+            "randomizationType": "switchback",
+            "switchbackClusters": {"store_id": "store_key"},
+            "switchbackStartAt": anchor, "switchbackPeriodMs": hour,
+        }]
+
+        class Clock:
+            now = anchor
+
+            def millis(self):
+                return self.now
+
+        sdk = ABsmartly.create(endpoint=self.base_url, api_key="test-api-key",
+                               application="website", environment="dev")
+        config = ContextConfig()
+        config.units = {"store_id": "e791e240fcd3df7d238cfc285f475e8152fcc0ec"}
+        config.publish_delay = -1
+        context = sdk.create_context(config)
+        context.wait_until_ready()
+        clock = context.clock = Clock()
+        context.set_attribute("store_key", "store-42")
+        clock.now = anchor + hour - 1
+        first = context.get_treatment("exp_sb")
+        clock.now = anchor + hour
+        second = context.get_treatment("exp_sb")
+        context.publish()
+
+        self.assertEqual((0, 1), (first, second))
+        body = [r for r in RECORDED if r["method"] == "PUT"][0]["body"]
+        self.assertEqual(
+            [(0, anchor + hour - 1), (1, anchor + hour)],
+            [(e["variant"], e["exposedAt"]) for e in body["exposures"]])
+        context.close()
+
+    def test_contains_audience_over_real_get_and_put(self):
+        # A strict audience using `contains`, received over GET, matches:
+        # the unit gets its assigned variant and the exposure records no
+        # audience mismatch.
+        CONTEXT["experiments"] = [{
+            "id": 3, "name": "exp_gold", "iteration": 1,
+            "unitType": "session_id", "seedHi": 100, "seedLo": 200,
+            "split": [0.5, 0.5], "trafficSeedHi": 1, "trafficSeedLo": 2,
+            "trafficSplit": [0, 1], "fullOnVariant": 0,
+            "applications": [{"name": "website"}],
+            "variants": [{"name": "A", "config": None},
+                         {"name": "B", "config": None}],
+            "audienceStrict": True,
+            "audience": json.dumps({"filter": [{"contains": [
+                {"var": "tags"}, {"value": "gold"}]}]}),
+        }]
+        sdk = ABsmartly.create(endpoint=self.base_url, api_key="test-api-key",
+                               application="website", environment="dev")
+        config = ContextConfig()
+        config.units = {"session_id": "e791e240fcd3df7d238cfc285f475e8152fcc0ec"}
+        config.publish_delay = -1
+        context = sdk.create_context(config)
+        context.wait_until_ready()
+        context.set_attribute("tags", ["gold"])
+        self.assertEqual(1, context.get_treatment("exp_gold"))
+        context.publish()
+
+        body = [r for r in RECORDED if r["method"] == "PUT"][0]["body"]
+        self.assertEqual(
+            [(3, 1, True, False)],
+            [(e["id"], e["variant"], e["assigned"], e["audienceMismatch"])
              for e in body["exposures"]])
         context.close()
 

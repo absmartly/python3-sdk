@@ -1,0 +1,3 @@
+# The switchback fixtures are byte copies of the Collector's blobs, which
+# test_fixtures_match_the_collector_blobs hashes: never convert line endings.
+test/res/switchback/*.json -text

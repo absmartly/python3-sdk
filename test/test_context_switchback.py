@@ -6808,19 +6808,20 @@ class Review4264ab3Test(SwitchbackTestCase):
     def test_a_first_install_read_ignores_an_explicit_relookup(self):
         # The override's first call installs exp_sb, takes its slot (+5),
         # then looks exp_sb up again at an explicit +2H+9 and returns the
-        # first slot. Without a scope, the relookup's other slot replaced
-        # the handoff, so the returned one is resolved again at the clock's
-        # next reading (+H+7, period 1) and exposed exactly once, never at
-        # the discarded time (period 2 would serve arm 0).
+        # first slot. The narrowed first-install contract (Q6): the read has
+        # no timing scope, so the relookup's other slot replaced the
+        # handoff and the returned one is resolved again (the override is
+        # called again) at one new reading (+H+7, period 1), which serves
+        # and stamps the one exposure. The discarded +2H+9 is never
+        # published (period 2 would serve arm 0).
         test = self
+        calls = []
 
         class Relookup(Context):
-            calls = 0
-
             def get_assignment(self, name, exposed_at=None):
                 if name == "exp_sb":
-                    self.calls += 1
-                    if self.calls == 1:
+                    calls.append(name)
+                    if len(calls) == 1:
                         test.refresh_to(self, switchback())
                     slot = super().get_assignment(name, exposed_at)
                     super().get_assignment(
@@ -6831,6 +6832,7 @@ class Review4264ab3Test(SwitchbackTestCase):
         value, readings, published = self.walk_readings(
             Relookup, [unit_twin(1, "exp_sb")], "get_treatment", "exp_sb")
         self.assertEqual(EXPECTED_2_ARMS[1], value)
+        self.assertEqual(2, len(calls))
         self.assertEqual([ANCHOR + 5, ANCHOR + HOUR + 7], readings)
         self.assertEqual([("exp_sb", EXPECTED_2_ARMS[1], ANCHOR + HOUR + 7)],
                          published)
@@ -6989,13 +6991,15 @@ class Review4264ab3Test(SwitchbackTestCase):
                     [(e[1], e[3], e[4]) for e in
                      self.published_exposures(context)])
 
-    def test_a_first_installed_copy_keeps_its_own_lookup(self):
+    def test_a_first_installed_copy_follows_the_latest_lookup(self):
         # The override copies exp_sb looked up at +7, looks the same slot up
-        # again at +9 and returns the copy, the slot or a wrapper of it. A
-        # native copy keeps its own lookup (+7); the slot and a wrapper use
-        # the slot's latest (+9). Each is exposed once, with one override
-        # call, whether exp_sb was a switchback before the read or the
-        # override's first call installed it.
+        # again at +9 and returns the copy, the slot or a wrapper of it.
+        # With exp_sb a switchback before the read, a native copy keeps its
+        # own lookup (+7); the slot and a wrapper use the slot's latest
+        # (+9). When the override's first call installs exp_sb, the read has
+        # no timing scope, so every shape follows that latest lookup (+9):
+        # the narrowed first-install contract (Q6). Each is exposed once,
+        # with one override call, at the time that served it.
         import copy
         from types import SimpleNamespace
 
@@ -7024,11 +7028,95 @@ class Review4264ab3Test(SwitchbackTestCase):
                         Relookup, [unit_twin(1, "exp_sb") if installs
                                    else switchback()],
                         "get_treatment", "exp_sb")
-                    at = ANCHOR + (7 if shape == "copy" else 9)
+                    at = ANCHOR + (7 if shape == "copy" and not installs
+                                   else 9)
                     self.assertEqual(EXPECTED_2_ARMS[0], value)
                     self.assertEqual(1, len(calls))
                     self.assertEqual([("exp_sb", EXPECTED_2_ARMS[0], at)],
                                      published)
+
+    def test_a_first_install_walk_may_take_a_nested_losers_reading(self):
+        # alias's override peeks the strict-audience loser and returns it.
+        # With the switchbacks installed before the read, that peek is its
+        # own read: the walk reads the clock itself for target (+H+7,
+        # period 1). When alias's first call installs them, the read has no
+        # timing scope, so the walk takes the peek's reading (+5, period 0)
+        # for target: the narrowed first-install contract (Q6). Either way
+        # one reading serves the arm and stamps its exposure.
+        test = self
+        arms = [{"name": "A", "config": None}, {"name": "B", "config": None}]
+        switchbacks = [
+            switchback(2, "strict", audienceStrict=True,
+                       audience=STRICT_GOLD_AUDIENCE, variants=arms),
+            switchback(3, "target")]
+        for installs in (False, True):
+            stash = []
+
+            class Alias(Context):
+                calls = 0
+
+                def get_assignment(self, name, exposed_at=None):
+                    if name == "alias":
+                        self.calls += 1
+                        if installs and self.calls == 1:
+                            test.refresh_to(self, unit_twin(1, "alias"),
+                                            *switchbacks)
+                        self.peek_treatment("strict")
+                        return stash[-1]
+                    slot = super().get_assignment(name, exposed_at)
+                    if name == "strict":
+                        stash.append(slot)
+                    return slot
+
+            experiments = [unit_twin(1, "alias")] + \
+                ([] if installs else switchbacks)
+            at = ANCHOR + 5 if installs else ANCHOR + HOUR + 7
+            arm = EXPECTED_2_ARMS[0 if installs else 1]
+            for api in ("get_variable_value", "peek_variable_value"):
+                with self.subTest(installs=installs, api=api):
+                    value, readings, published = self.walk_readings(
+                        Alias, experiments, api, "sb.arm", -1)
+                    self.assertEqual(arm, value)
+                    self.assertEqual([ANCHOR + 5, ANCHOR + HOUR + 7],
+                                     readings)
+                    self.assertEqual(
+                        [] if api.startswith("peek") else
+                        [("target", arm, at)], published)
+
+    def test_a_first_install_walk_never_takes_an_explicit_losers_time(self):
+        # alias's first call installs the switchbacks and returns strict
+        # looked up at an explicit +H+9, which loses. That time is strict's
+        # alone: the walk reads the clock for target (+5, period 0) and
+        # never serves or publishes at +H+9 (period 1).
+        test = self
+        arms = [{"name": "A", "config": None}, {"name": "B", "config": None}]
+
+        class Alias(Context):
+            calls = 0
+
+            def get_assignment(self, name, exposed_at=None):
+                if name == "alias":
+                    self.calls += 1
+                    if self.calls == 1:
+                        test.refresh_to(
+                            self, unit_twin(1, "alias"),
+                            switchback(2, "strict", audienceStrict=True,
+                                       audience=STRICT_GOLD_AUDIENCE,
+                                       variants=arms),
+                            switchback(3, "target"))
+                    return super().get_assignment(
+                        "strict", exposed_at=ANCHOR + HOUR + 9)
+                return super().get_assignment(name, exposed_at)
+
+        for api in ("get_variable_value", "peek_variable_value"):
+            with self.subTest(api=api):
+                value, readings, published = self.walk_readings(
+                    Alias, [unit_twin(1, "alias")], api, "sb.arm", -1)
+                self.assertEqual(EXPECTED_2_ARMS[0], value)
+                self.assertEqual([ANCHOR + 5], readings)
+                self.assertEqual(
+                    [] if api.startswith("peek") else
+                    [("target", EXPECTED_2_ARMS[0], ANCHOR + 5)], published)
 
 
 if __name__ == "__main__":

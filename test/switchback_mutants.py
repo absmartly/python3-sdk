@@ -1110,29 +1110,6 @@ MUTANTS = [
      "        if read.slot is not _switchback_slot(assignment):\n",
      "        if read.slot is None or _switchback_slot(assignment) is None or "
      "read.slot.name != _switchback_slot(assignment).name:\n"),
-    ("read-time-of-ignores-copy", CONTEXT,
-     "        if copied is not None and copied[0] is None:\n"
-     "            return copied[1], copied[2]\n",
-     ""),
-    ("read-time-of-copy-before-slot", CONTEXT,
-     "        read = self._switchback_read\n"
-     "        if read.slot is not _switchback_slot(assignment):\n"
-     "            return None, False\n"
-     "        copied = getattr(assignment, \"_copied_lookup\", None)\n"
-     "        if copied is not None and copied[0] is None:\n"
-     "            return copied[1], copied[2]\n",
-     "        read = self._switchback_read\n"
-     "        copied = getattr(assignment, \"_copied_lookup\", None)\n"
-     "        if copied is not None and copied[0] is None:\n"
-     "            return copied[1], copied[2]\n"
-     "        if read.slot is not _switchback_slot(assignment):\n"
-     "            return None, False\n"),
-    ("copy-skips-unscoped-snapshot", CONTEXT,
-     "            elif read is not None and read.slot is self:\n",
-     "            elif False:\n"),
-    ("unscoped-copy-made-explicit", CONTEXT,
-     "                clone._copied_lookup = (None, read.now, read.explicit)\n",
-     "                clone._copied_lookup = (None, read.now, True)\n"),
     ("nested-loser-starts-walk-clock", CONTEXT,
      "                        if now is None and not scoped:\n"
      "                            now = handed\n",

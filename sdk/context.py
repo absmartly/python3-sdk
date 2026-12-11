@@ -145,11 +145,6 @@ class _SwitchbackAssignment(Assignment):
             if lookups is not None and self in lookups:
                 clone._copied_lookup = (scope, lookups[self],
                                         scope[3][self])
-            elif read is not None and read.slot is self:
-                # A first-install read has no scope; a native copy still
-                # keeps the lookup time it was made at, even after a later
-                # lookup of the same slot.
-                clone._copied_lookup = (None, read.now, read.explicit)
         return clone
 
 
@@ -2140,11 +2135,11 @@ class Context:
                     # A time the caller passed (an override's exposed_at)
                     # governs this slot only, never a shared walk reading.
                     read.explicit = exposed_at is not None
-                    assignment._lookup_read = read
                     if scope is not None:
                         # Keyed by the slot, so a lookup the override makes
                         # under another name (a redirect) is recorded too:
                         # only the slot it returns is ever matched.
+                        assignment._lookup_read = read
                         if scope[2] is None:
                             scope[2] = {}
                             scope[3] = {}
@@ -2214,16 +2209,15 @@ class Context:
 
     def _read_lookup_of(self, assignment):
         # For a read without a timing scope (it began before the first
-        # switchback was installed), the (time, explicit) its slot was last
-        # looked up at on this thread; a native copy made since keeps the
-        # lookup it was made at, a wrapper follows the slot. A None time
-        # when a nested read resolved another slot since.
+        # switchback was installed), the (time, explicit) of this thread's
+        # latest lookup of the returned slot, whatever its shape (slot, copy
+        # or wrapper). A None time when the latest lookup was of another
+        # slot: the caller then resolves the name again at one reading of
+        # its own. Lookups made before that latest one are not tracked
+        # (see README, "Switchback Experiments").
         read = self._switchback_read
         if read.slot is not _switchback_slot(assignment):
             return None, False
-        copied = getattr(assignment, "_copied_lookup", None)
-        if copied is not None and copied[0] is None:
-            return copied[1], copied[2]
         return read.now, read.explicit
 
     def _make_switchback_read(self):

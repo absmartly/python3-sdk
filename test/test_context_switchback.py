@@ -2077,8 +2077,6 @@ class SwitchbackHandoffTimingTest(SwitchbackTestCase):
         context.get_variable_value("sb.arm", -1)
         context.peek_variable_value("sb.arm", -1)
         self.assertEqual(["exp_a", "exp_a"], seen)
-        # exp_a takes the switchback route at the walk's reading; exp_b,
-        # after it, never reaches the switchback route.
         self.assertEqual(["exp_a", "exp_a"], routed)
 
     def test_mixed_walk_writes_no_read_time_for_unit_candidates(self):
@@ -2940,7 +2938,6 @@ class SwitchbackReentrancyTest(SwitchbackTestCase):
             self.assertNotIn(name, vars(context), name)
         self.assertIs(context_module._NO_SWITCHBACK_READ,
                       context._switchback_read)
-        # set_data installs the shared empty names, never a new set.
         self.assertIs(context_module._NO_SWITCHBACK_NAMES,
                       context._switchback_names)
         switchbacks = self.create_context([switchback()])
@@ -4984,7 +4981,6 @@ class SwitchbackHookScopeTest(SwitchbackTestCase):
 
 class ForwardedViewAttributionTest(SwitchbackTestCase):
     def test_forwarding_survives_an_unrelated_unit_added_by_the_hook(self):
-        # The attribution is unchanged, so the exposure is kept.
         from sdk.context import Context
         test = self
 
@@ -5243,7 +5239,6 @@ class NonFiniteUnitExposureTest(SwitchbackTestCase):
 
         shapes = {"native": None, "subclass": subclass_copy,
                   "wrapper": lambda a: SimpleNamespace(**vars(a)),
-                  # Not an SDK slot, so an ordinary assignment.
                   "foreign-slot": lambda a: SimpleNamespace(
                       **dict(vars(a), switchback_slot=object()))}
         for (name, shape), value in ((s, v) for s in shapes.items()
@@ -5322,7 +5317,6 @@ class NonFiniteUnitExposureTest(SwitchbackTestCase):
 
                 self.client.published.clear()
                 self.clock.now = ANCHOR + 5
-                # x draws arm 0 and the retired switchback serves arm 1.
                 context = self.subclass_context(
                     Redirect,
                     [switchback(), unit_twin(2, "x", unitType="visitor",
@@ -7536,6 +7530,224 @@ class DiscardedLookupTest(SwitchbackTestCase):
                             [(e[1], e[3], e[4]) for e in
                              self.published_exposures(context)])
 
+    def test_a_discarded_lookup_never_seeds_another_period(self):
+        # store-42 from the anchor, store-43 from +H+8. The override
+        # discards a period-1 lookup at +H+9 (store-43) and returns its +7
+        # lookup: period 0, store-42, exposed at +7. A later plain read at
+        # +H+7 is period 1's first effective read: the cluster then is
+        # store-42, so its period-1 arm is served and exposed at +H+7, never
+        # the discarded lookup's store-43 arm or its +H+9.
+        for api, args in (("get_treatment", ("exp_sb",)),
+                          ("get_variable_value", ("sb.arm", -1))):
+            with self.subTest(api=api):
+                class Discard(Context):
+                    armed = True
+
+                    def get_assignment(self, name, exposed_at=None):
+                        if name == "exp_sb" and self.armed:
+                            super().get_assignment(
+                                name, exposed_at=ANCHOR + HOUR + 9)
+                            return super().get_assignment(
+                                name, exposed_at=ANCHOR + 7)
+                        return super().get_assignment(name, exposed_at)
+
+                self.client.published.clear()
+                self.clock.now = ANCHOR
+                context = self.subclass_context(Discard, [switchback()])
+                context.set_attribute(CLUSTER_PATH, "store-42")
+                self.clock.now = ANCHOR + HOUR + 8
+                context.set_attribute(CLUSTER_PATH, "store-43")
+                self.clock.now = ANCHOR + HOUR + 20
+                first = draw("store-42", 0, 2)
+                self.assertEqual(first, getattr(context, api)(*args))
+                context.armed = False
+                self.clock.now = ANCHOR + HOUR + 7
+                second = draw("store-42", 1, 2)
+                self.assertNotEqual(second, draw("store-43", 1, 2))
+                self.assertEqual(second, getattr(context, api)(*args))
+                self.assertEqual(
+                    [("exp_sb", first, ANCHOR + 7),
+                     ("exp_sb", second, ANCHOR + HOUR + 7)],
+                    [(e[1], e[3], e[4]) for e in
+                     self.published_exposures(context)])
+
+    def test_a_discarded_lookup_never_evicts_an_exposed_period(self):
+        # Periods 0 (store-42, at +5) and 1 (store-43, at +H+5) are exposed,
+        # filling the two retained periods. The override then discards a
+        # period-2 lookup and returns a period-0 lookup at +7: period 0 is
+        # still retained and exposed, so its arm is served and nothing new
+        # is published.
+        for api, args in (("get_treatment", ("exp_sb",)),
+                          ("get_variable_value", ("sb.arm", -1))):
+            with self.subTest(api=api):
+                class Discard(Context):
+                    armed = False
+
+                    def get_assignment(self, name, exposed_at=None):
+                        if name == "exp_sb" and self.armed:
+                            super().get_assignment(
+                                name, exposed_at=ANCHOR + 2 * HOUR + 1)
+                            return super().get_assignment(
+                                name, exposed_at=ANCHOR + 7)
+                        return super().get_assignment(name, exposed_at)
+
+                self.client.published.clear()
+                self.clock.now = ANCHOR
+                context = self.subclass_context(Discard, [switchback()])
+                context.set_attribute(CLUSTER_PATH, "store-42")
+                self.clock.now = ANCHOR + 5
+                period0 = getattr(context, api)(*args)
+                self.clock.now = ANCHOR + 6
+                context.set_attribute(CLUSTER_PATH, "store-43")
+                self.clock.now = ANCHOR + HOUR + 5
+                period1 = getattr(context, api)(*args)
+                context.armed = True
+                self.clock.now = ANCHOR + HOUR + 10
+                self.assertEqual(period0, getattr(context, api)(*args))
+                self.assertEqual(
+                    [("exp_sb", period0, ANCHOR + 5),
+                     ("exp_sb", period1, ANCHOR + HOUR + 5)],
+                    [(e[1], e[3], e[4]) for e in
+                     self.published_exposures(context)])
+
+    def test_a_typed_variable_customisation_is_kept(self):
+        # The override returns a copy whose variables hold True where the
+        # slot holds 1 (True == 1 in Python): the caller gets True, and
+        # store-42's arm is exposed at +7.
+        import copy
+
+        class Typed(Context):
+            def get_assignment(self, name, exposed_at=None):
+                if name == "exp_sb":
+                    super().get_assignment(name, exposed_at=ANCHOR + 9)
+                    result = copy.copy(super().get_assignment(
+                        name, exposed_at=ANCHOR + 7))
+                    result.variables = {"sb.arm": True}
+                    return result
+                return super().get_assignment(name, exposed_at)
+
+        context = self.setup_clusters(Typed)
+        value = context.get_variable_value("sb.arm", -1)
+        self.assertIs(True, value)
+        self.assertEqual(
+            [("exp_sb", draw("store-42", 0, 2), ANCHOR + 7)],
+            [(e[1], e[3], e[4]) for e in
+             self.published_exposures(context)])
+
+    def test_a_discarded_period_lookup_leaves_no_retained_period(self):
+        # The override discards a period-1 lookup and returns its period-0
+        # lookup. Only period 0 is retained afterwards; period 1 is
+        # resolved afresh (and its slot was never exposed) on a later read.
+        from sdk.context import _switchback_slot_key
+
+        class Discard(Context):
+            def get_assignment(self, name, exposed_at=None):
+                if name == "exp_sb":
+                    super().get_assignment(name, exposed_at=ANCHOR + HOUR + 9)
+                    return super().get_assignment(name, exposed_at=ANCHOR + 7)
+                return super().get_assignment(name, exposed_at)
+
+        self.clock.now = ANCHOR + 20
+        context = self.subclass_context(Discard, [switchback()])
+        context.get_treatment("exp_sb")
+        self.assertEqual({0}, context._switchback_epochs["exp_sb"].periods)
+        self.assertNotIn(_switchback_slot_key("exp_sb", 1),
+                         context.assignment_cache)
+
+    def test_a_discarded_lookup_restores_the_slot_it_replaced(self):
+        # Period 1's slot is cached by a peek. A refresh changes full-on so
+        # that slot is no longer current; the override then discards a new
+        # period-1 lookup (which replaces it) and returns its period-0
+        # lookup. The replaced period-1 slot is restored, not left retired.
+        from sdk.context import _switchback_slot_key
+
+        class Discard(Context):
+            armed = False
+
+            def get_assignment(self, name, exposed_at=None):
+                if name == "exp_sb" and self.armed:
+                    super().get_assignment(name, exposed_at=ANCHOR + HOUR + 9)
+                    return super().get_assignment(name, exposed_at=ANCHOR + 7)
+                return super().get_assignment(name, exposed_at)
+
+        self.clock.now = ANCHOR + HOUR + 5
+        context = self.subclass_context(Discard,
+                                        [switchback(fullOnVariant=0)])
+        context.peek_treatment("exp_sb")
+        key = _switchback_slot_key("exp_sb", 1)
+        before = context.assignment_cache[key]
+        self.refresh_to(context, switchback(fullOnVariant=1))
+        context.armed = True
+        self.clock.now = ANCHOR + HOUR + 20
+        context.get_treatment("exp_sb")
+        self.assertIs(before, context.assignment_cache[key])
+        self.assertFalse(before.retired)
+
+    def test_a_discarded_nested_period_lookup_is_settled_by_the_outer_read(
+            self):
+        # A nested peek the override makes at +H+9 installs period 1; the
+        # override returns its own period-0 lookup. The nested install is
+        # the outer read's to discard: period 1 is not retained.
+        from sdk.context import _switchback_slot_key
+
+        class Nested(Context):
+            inside = False
+
+            def get_assignment(self, name, exposed_at=None):
+                if name == "exp_sb" and not self.inside:
+                    self.inside = True
+                    try:
+                        self.clock.now = ANCHOR + HOUR + 9
+                        self.peek_treatment("exp_sb")
+                    finally:
+                        self.inside = False
+                        self.clock.now = ANCHOR + 20
+                    return super().get_assignment(name, exposed_at=ANCHOR + 7)
+                return super().get_assignment(name, exposed_at)
+
+        self.clock.now = ANCHOR + 20
+        context = self.subclass_context(Nested, [switchback()])
+        context.get_treatment("exp_sb")
+        self.assertEqual({0}, context._switchback_epochs["exp_sb"].periods)
+        self.assertNotIn(_switchback_slot_key("exp_sb", 1),
+                         context.assignment_cache)
+
+    def test_a_handed_off_treatment_settles_its_lookups(self):
+        # get_treatment's own scoped path (exp_sb not routed by name): the
+        # override discards a period-1 lookup and returns its period-0
+        # lookup; period 1 is not retained afterwards.
+        from sdk.context import _switchback_slot_key
+
+        class Discard(Context):
+            def get_assignment(self, name, exposed_at=None):
+                if name == "exp_sb":
+                    super().get_assignment(name, exposed_at=ANCHOR + HOUR + 9)
+                    return super().get_assignment(name, exposed_at=ANCHOR + 7)
+                return super().get_assignment(name, exposed_at)
+
+        self.clock.now = ANCHOR + 20
+        context = self.subclass_context(Discard, [switchback()])
+        context._switchback_names = frozenset()
+        context.get_treatment("exp_sb")
+        self.assertNotIn(_switchback_slot_key("exp_sb", 1),
+                         context.assignment_cache)
+
+    def test_an_effective_scoped_read_still_trims_old_periods(self):
+        # Periods 0 and 1 are retained; a read through the override that
+        # returns its period-2 lookup keeps periods 1 and 2 only.
+        class Pass(Context):
+            def get_assignment(self, name, exposed_at=None):
+                return super().get_assignment(name, exposed_at)
+
+        self.clock.now = ANCHOR + 5
+        context = self.subclass_context(Pass, [switchback()])
+        context.peek_treatment("exp_sb")
+        self.clock.now = ANCHOR + HOUR + 5
+        context.peek_treatment("exp_sb")
+        self.clock.now = ANCHOR + 2 * HOUR + 5
+        context.get_treatment("exp_sb")
+        self.assertEqual({1, 2}, context._switchback_epochs["exp_sb"].periods)
+
 
 class DegradedDefinitionDiagnosticTest(SwitchbackTestCase):
     def warnings_for(self, *definitions):
@@ -7549,27 +7761,99 @@ class DegradedDefinitionDiagnosticTest(SwitchbackTestCase):
         return [line for line in logs.output if "marker" not in line]
 
     def test_an_unusable_field_is_named_once_without_values(self):
+        # Each malformed value carries a marker that must not be logged.
         cases = (
-            ({"switchbackClusters": {UNIT_TYPE: "a..b"}},
-             "unusable switchbackClusters: serving the legacy path"),
-            ({"switchbackStartAt": ANCHOR + 1},
-             "unusable switchbackStartAt: no schedule draw"),
-            ({"switchbackPeriodMs": 0},
-             "unusable switchbackPeriodMs: no schedule draw"),
-            ({"split": [1.0]},
-             "unusable split: no schedule draw"))
-        for fields, message in cases:
+            ({"switchbackClusters": {UNIT_TYPE: "secret..marker"}},
+             "unusable switchbackClusters: serving the legacy path (control "
+             "with no exposure, unless an override is set)",
+             ("secret", "marker", UNIT_TYPE)),
+            ({"switchbackStartAt": ANCHOR + 7919},
+             "unusable switchbackStartAt: no schedule draw",
+             (str(ANCHOR + 7919),)),
+            ({"switchbackPeriodMs": -7919},
+             "unusable switchbackPeriodMs: no schedule draw",
+             ("7919",)),
+            ({"split": [0.7919]},
+             "unusable split: no schedule draw",
+             ("7919",)))
+        for fields, message, markers in cases:
             with self.subTest(fields=sorted(fields)):
                 definition = switchback(**fields)
                 lines = self.warnings_for(definition, definition)
                 self.assertEqual(1, len(lines), lines)
-                self.assertIn("Switchback experiment 'exp_sb' has an " +
-                              message, lines[0])
-                self.assertNotIn(CLUSTER_KEY, lines[0])
+                self.assertTrue(lines[0].endswith(
+                    "Switchback experiment 'exp_sb' has an " + message),
+                    lines[0])
+                for marker in markers:
+                    self.assertNotIn(marker, lines[0])
 
     def test_a_valid_or_legacy_definition_logs_nothing(self):
         self.assertEqual([], self.warnings_for(
             switchback(), switchback(switchbackClusters=None)))
+
+    def test_an_unreadable_field_never_stops_a_refresh(self):
+        # A custom data provider's Experiment whose switchbackClusters
+        # accessor raises: the switchback degrades, and a valid sibling
+        # updated in the same refresh is still installed.
+        from sdk.json.experiment import Experiment
+
+        class Unreadable(Experiment):
+            @property
+            def switchbackClusters(self):
+                raise RuntimeError("unreadable")
+
+            @switchbackClusters.setter
+            def switchbackClusters(self, value):
+                pass
+
+        self.clock.now = ANCHOR + 5
+        context = self.create_context([unit_twin(2, "exp_unit",
+                                                 fullOnVariant=0)])
+        self.assertIsNone(context.get_experiment("exp_sb"))
+        data = context_data([switchback(),
+                             unit_twin(2, "exp_unit", fullOnVariant=1)])
+        for experiment in data.experiments:
+            if experiment.name == "exp_sb":
+                experiment.__class__ = Unreadable
+        self.client.refresh_data = data
+        context.refresh()
+        self.assertEqual(1, context.peek_treatment("exp_unit"))
+        self.assertIsNotNone(context.get_experiment("exp_sb"))
+
+    def test_a_diagnostic_that_raises_never_stops_the_install(self):
+        # A field that reads fine for the definition but raises when the
+        # diagnostic reads it again: the switchback and its siblings are
+        # still installed.
+        from sdk.json.experiment import Experiment
+
+        class Flaky(Experiment):
+            reads = 0
+
+            @property
+            def split(self):
+                Flaky.reads += 1
+                if Flaky.reads > 1:
+                    raise RuntimeError("flaky")
+                return [1.0]
+
+            @split.setter
+            def split(self, value):
+                pass
+
+        self.clock.now = ANCHOR + 5
+        context = self.create_context([unit_twin(2, "exp_unit",
+                                                 fullOnVariant=0)])
+        data = context_data([switchback(),
+                             unit_twin(2, "exp_unit", fullOnVariant=1)])
+        for experiment in data.experiments:
+            if experiment.name == "exp_sb":
+                experiment.__class__ = Flaky
+        self.client.refresh_data = data
+        Flaky.reads = 0
+        context.refresh()
+        self.assertGreaterEqual(Flaky.reads, 2)
+        self.assertEqual(1, context.peek_treatment("exp_unit"))
+        self.assertIsNotNone(context.get_experiment("exp_sb"))
 
 
 if __name__ == "__main__":

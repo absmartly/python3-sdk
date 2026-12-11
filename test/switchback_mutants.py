@@ -246,8 +246,8 @@ MUTANTS = [
     ("retain-three-periods", CONTEXT,
      "_SWITCHBACK_RETAINED_PERIODS = 2", "_SWITCHBACK_RETAINED_PERIODS = 3"),
     ("evict-newest-period", CONTEXT,
-     "            evicted = min(p for p in epoch.periods if p != period)",
-     "            evicted = max(p for p in epoch.periods if p != period)"),
+     "            evicted = min(p for p in epoch.periods if p != keep)",
+     "            evicted = max(p for p in epoch.periods if p != keep)"),
     ("epoch-slots-kept", CONTEXT,
      "                self._drop_switchback_epoch(experiment_name)\n"
      "            if switchback is None:",
@@ -674,7 +674,6 @@ MUTANTS = [
     ("non-finite-exposed-at-floored", CONTEXT,
      "        if isinstance(now, float) and math.isfinite(now):\n",
      "        if isinstance(now, float):\n"),
-    # Publish serializer: only event-level null fields are left out.
     ("serializer-strips-caller-nulls", SERIALIZER,
      "        event = jsons.dump(publish_event)\n",
      "        event = jsons.dump(publish_event, strip_nulls=True)\n"),
@@ -1103,8 +1102,8 @@ MUTANTS = [
      "                            exposed_at is None:\n",
      "                    if scope is not None and scope[4]:\n"),
     ("treatment-scope-is-walk", CONTEXT,
-     "            scope = [experiment_name, None, None, None, False, None]\n",
-     "            scope = [experiment_name, None, None, None, True, None]\n"),
+     "            scope = [experiment_name, None, None, None, False, None, None]\n",
+     "            scope = [experiment_name, None, None, None, True, None, None]\n"),
     ("read-time-of-any-slot", CONTEXT,
      "        if read.slot is not _switchback_slot(assignment):\n",
      "        if read.slot is None:\n"),
@@ -1172,8 +1171,18 @@ MUTANTS = [
      "            return resolved\n",
      "        return resolved\n"),
     ("discarded-seed-variables-compared-by-identity", CONTEXT,
-     "        changed_variables = variables != slot.variables\n",
+     "        changed_variables = not _same_typed(variables, slot.variables)\n",
      "        changed_variables = variables is not slot.variables\n"),
+    ("discarded-seed-variables-compared-by-value", CONTEXT,
+     "        changed_variables = not _same_typed(variables, slot.variables)\n",
+     "        changed_variables = variables != slot.variables\n"),
+    ("same-typed-ignores-type", CONTEXT,
+     "    if type(a) is not type(b):\n        return False\n",
+     ""),
+    ("same-typed-shallow-dict", CONTEXT,
+     "        return a.keys() == b.keys() and \\\n"
+     "            all(_same_typed(a[k], b[k]) for k in a)\n",
+     "        return a == b\n"),
     ("discarded-seed-keeps-an-unchanged-variant", CONTEXT,
      "        if changed_variant:\n"
      "            customised.variant = variant\n",
@@ -1182,12 +1191,51 @@ MUTANTS = [
      "            parent[5].update(scope[5])\n",
      "            pass\n"),
     ("degraded-definition-not-reported", CONTEXT,
-     "                    _warn_degraded_switchback(experiment_variables.data,\n"
-     "                                              switchback)\n",
-     ""),
+     "                        _warn_degraded_switchback(\n"
+     "                            experiment_variables.data, switchback)\n",
+     "                        pass\n"),
     ("degraded-legacy-map-reported", CONTEXT,
-     "    if getattr(experiment, \"switchbackClusters\", None) is None or \\\n",
-     "    if False or \\\n"),
+     "            getattr(experiment, \"switchbackClusters\", None) is None:\n",
+     "            False:\n"),
+    ("degraded-diagnostic-error-escapes", CONTEXT,
+     "                    except Exception:\n"
+     "                        # A diagnostic never stops valid siblings\n",
+     "                    except ZeroDivisionError:\n"
+     "                        # A diagnostic never stops valid siblings\n"),
+    ("discarded-install-kept", CONTEXT,
+     "                if slot is kept or self.assignment_cache.get(key) is not slot \\\n"
+     "                        or not self._retire(slot):\n",
+     "                if True:\n"),
+    ("discarded-install-not-restored", CONTEXT,
+     "                if replaced is not None:\n"
+     "                    self.assignment_cache[key] = replaced\n"
+     "                else:\n",
+     "                if False:\n"
+     "                    pass\n"
+     "                else:\n"),
+    ("discarded-install-period-retained", CONTEXT,
+     "                    if epoch is not None and slot._period is not None:\n"
+     "                        epoch.periods.discard(slot._period)\n",
+     "                    pass\n"),
+    ("scoped-install-trims-at-once", CONTEXT,
+     "                                           period, bool(scopes))\n",
+     "                                           period, False)\n"),
+    ("nested-installs-settled-early", CONTEXT,
+     "        if scopes:\n"
+     "            parent = scopes[-1]\n"
+     "            if parent[6] is None:\n",
+     "        if False:\n"
+     "            parent = scopes[-1]\n"
+     "            if parent[6] is None:\n"),
+    ("treatment-installs-never-settled", CONTEXT,
+     "            self._settle_installs(scope, scopes, assignment)\n"
+     "        else:\n",
+     "        else:\n"),
+    ("settled-reads-never-trim", CONTEXT,
+     "            for name in {install[0] for install in installs}:\n"
+     "                self._trim_switchback_periods(\n",
+     "            for name in ():\n"
+     "                self._trim_switchback_periods(\n"),
     ("discarded-explicit-relookup-time", CONTEXT,
      "            if resolved_at is None:\n"
      "                return self._switchback_treatment(experiment_name,\n"

@@ -153,7 +153,6 @@ class ExperimentVariables:
     # The holdouts covering the experiment, sorted by id; None when it has
     # none (or none of its holdoutIds names a usable holdout).
     holdouts: Optional[list] = None
-    # The parsed switchback definition; None for a unit experiment.
     switchback: Optional["_Switchback"] = None
 
 
@@ -240,16 +239,19 @@ class _Switchback:
 
 
 def _warn_degraded_switchback(experiment, switchback):
-    # Once per new definition: a supplied switchback field that cannot be
-    # used. An unusable cluster map takes the legacy path (ineligible
-    # control); an unusable schedule leaves no draw (rules, full-on and
-    # overrides still apply). Logs field and experiment names only, never
-    # attribute or cluster values. A definition without a cluster map is
-    # the legacy path by design and stays quiet, as does one whose fields
-    # could not be read at all (installed() already reports it).
-    if getattr(experiment, "switchbackClusters", None) is None or \
-            switchback.identity[0] == "unreadable":
+    # Once per new definition (the caller ignores any error, so a field
+    # that raises never stops the install): a supplied switchback field
+    # that cannot be used. An unusable cluster map takes the legacy path
+    # (ineligible control); an unusable schedule leaves no draw (rules,
+    # full-on and overrides still apply). Logs field and experiment names
+    # only, never attribute or cluster values. A definition without a
+    # cluster map is the legacy path by design and stays quiet, as does one
+    # whose fields could not be read at all (installed() already reports
+    # it).
+    if switchback.identity[0] == "unreadable" or \
+            getattr(experiment, "switchbackClusters", None) is None:
         return
+    split = getattr(experiment, "split", None)
     fields = []
     if switchback.sources is None:
         fields.append("switchbackClusters")
@@ -260,15 +262,29 @@ def _warn_degraded_switchback(experiment, switchback):
             fields.append("switchbackStartAt")
         if switchback.period_ms is None or switchback.period_ms <= 0:
             fields.append("switchbackPeriodMs")
-        split = getattr(experiment, "split", None)
         if not isinstance(split, (list, tuple)) or len(split) < 2:
             fields.append("split")
     if fields:
         logger.warning(
             "Switchback experiment '%s' has an unusable %s: %s",
             getattr(experiment, "name", None), ", ".join(fields),
-            "serving the legacy path (control, no exposure)"
-            if switchback.sources is None else "no schedule draw")
+            "serving the legacy path (control with no exposure, unless an "
+            "override is set)" if switchback.sources is None
+            else "no schedule draw")
+
+
+def _same_typed(a, b):
+    # Equal values of the same types, recursively through dicts and lists
+    # (True == 1 and 1 == 1.0 in Python, but they are different values).
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and \
+            all(_same_typed(a[k], b[k]) for k in a)
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and \
+            all(_same_typed(x, y) for x, y in zip(a, b))
+    return a == b
 
 
 def _source(assignment):
@@ -1033,8 +1049,13 @@ class Context:
                 else:
                     self._switchback_generations += 1
                     switchback.generation = self._switchback_generations
-                    _warn_degraded_switchback(experiment_variables.data,
-                                              switchback)
+                    try:
+                        _warn_degraded_switchback(
+                            experiment_variables.data, switchback)
+                    except Exception:
+                        # A diagnostic never stops valid siblings
+                        # installing.
+                        pass
 
             self.index = index
             if switchbacks:
@@ -1724,7 +1745,7 @@ class Context:
             read = self._switchback_read
             if read is _NO_SWITCHBACK_READ:
                 read = self._make_switchback_read()
-            scope = [experiment_name, None, None, None, False, None]
+            scope = [experiment_name, None, None, None, False, None, None]
             scopes = read.scopes
             scopes.append(scope)
             try:
@@ -1738,6 +1759,7 @@ class Context:
                 scoped_at = _close_scope(scope, scopes, assignment)[0]
                 assignment = self._unseed_discarded(scope, assignment,
                                                     scoped_at)
+            self._settle_installs(scope, scopes, assignment)
         else:
             assignment = self.get_assignment(experiment_name,
                                              exposed_at=exposed_at)
@@ -1873,8 +1895,9 @@ class Context:
         # switchback lookup, nested scopes merged into this one, whether
         # this is a variable walk's candidate (its reading holds for any
         # name), {serving: the time a lookup in this scope first resolved
-        # it}]; the list itself is the copy scope token.
-        scope = [experiment_name, now, None, None, walk, None]
+        # it}, [slots its lookups installed: (name, key, slot, the entry
+        # it replaced)]]; the list itself is the copy scope token.
+        scope = [experiment_name, now, None, None, walk, None, None]
         scopes = read.scopes
         scopes.append(scope)
         try:
@@ -1892,9 +1915,50 @@ class Context:
         if walk:
             read.walk_now = scope[1]
         if scope[2] is None:
+            self._settle_installs(scope, scopes, assignment)
             return assignment, None, False
         at, explicit = _close_scope(scope, scopes, assignment)
-        return self._unseed_discarded(scope, assignment, at), at, explicit
+        assignment = self._unseed_discarded(scope, assignment, at)
+        self._settle_installs(scope, scopes, assignment)
+        return assignment, at, explicit
+
+    def _settle_installs(self, scope, scopes, assignment):
+        # Slots an override's lookups installed in the shared cache are
+        # provisional until the read ends (period trimming waits too). A
+        # nested read hands its installs to the enclosing one. When the
+        # outermost read ends, every slot it installed other than the one
+        # it returned is a discarded lookup's: unless it was exposed, it is
+        # retired and the cache entry it replaced is restored, so it neither
+        # decides a later read nor evicts a retained period.
+        installs = scope[6]
+        if not installs:
+            return
+        if scopes:
+            parent = scopes[-1]
+            if parent[6] is None:
+                parent[6] = []
+            parent[6].extend(installs)
+            return
+        kept = _switchback_slot(assignment)
+        try:
+            self.context_lock.acquire_write()
+            for name, key, slot, replaced in reversed(installs):
+                if slot is kept or self.assignment_cache.get(key) is not slot \
+                        or not self._retire(slot):
+                    continue
+                if replaced is not None:
+                    self.assignment_cache[key] = replaced
+                else:
+                    del self.assignment_cache[key]
+                    epoch = self._switchback_epochs.get(name)
+                    if epoch is not None and slot._period is not None:
+                        epoch.periods.discard(slot._period)
+            for name in {install[0] for install in installs}:
+                self._trim_switchback_periods(
+                    name, kept._period
+                    if kept is not None and kept.name == name else None)
+        finally:
+            self.context_lock.release_write()
 
     def _unseed_discarded(self, scope, assignment, at):
         # The returned lookup is the read's one resolution (Java and JS take
@@ -1938,12 +2002,13 @@ class Context:
         resolved = self._get_switchback_assignment(slot.name, at, at)
         if resolved is None or assignment is slot:
             return assignment if resolved is None else resolved
-        # Each field the override changed (by value: a defensive copy of
-        # the slot's variables is not a change) is kept as it set it.
+        # Each field the override changed is kept as it set it. A copy of
+        # the slot's variables with equal values of the same types is not a
+        # change (True == 1, so types are compared too).
         variant = getattr(assignment, "variant", slot.variant)
         variables = getattr(assignment, "variables", slot.variables)
-        changed_variant = variant != slot.variant
-        changed_variables = variables != slot.variables
+        changed_variant = not _same_typed(variant, slot.variant)
+        changed_variables = not _same_typed(variables, slot.variables)
         if not changed_variant and not changed_variables:
             return resolved
         customised = copy.copy(resolved)
@@ -2708,8 +2773,6 @@ class Context:
                                                                   now)
                 scopes = getattr(self._switchback_read, "scopes", None)
                 if scopes:
-                    # An override's lookup seeded this cluster read; see
-                    # _unseed_discarded.
                     scope = scopes[-1]
                     if scope[5] is None:
                         scope[5] = {}
@@ -2731,8 +2794,17 @@ class Context:
                 assignment.variables = experiment.variables[assignment.variant]
 
             self.assignment_cache[slot_key] = assignment
+            scopes = getattr(self._switchback_read, "scopes", None)
             self._retain_switchback_period(experiment_name, switchback,
-                                           period)
+                                           period, bool(scopes))
+            if scopes:
+                # Provisional until the override's read ends; see
+                # _settle_installs.
+                scope = scopes[-1]
+                if scope[6] is None:
+                    scope[6] = []
+                scope[6].append((experiment_name, slot_key, assignment,
+                                 cached))
             return assignment
         finally:
             self.context_lock.release_write()
@@ -2943,11 +3015,13 @@ class Context:
                     _switchback_slot_key(experiment_name, period), None)
             self.assignment_cache.pop(experiment_name, None)
 
-    def _retain_switchback_period(self, experiment_name, switchback, period):
+    def _retain_switchback_period(self, experiment_name, switchback, period,
+                                  defer=False):
         # At most _SWITCHBACK_RETAINED_PERIODS period slots are kept; the
         # lowest index other than `period` is evicted, so the slot just
         # installed always survives. Re-entering an evicted period (a clock
-        # rewind) resolves and exposes it once more.
+        # rewind) resolves and exposes it once more. Inside an override's
+        # read (defer) trimming waits for _settle_installs.
         epoch = self._switchback_epochs.get(experiment_name)
         if epoch is None:
             epoch = _SwitchbackEpoch(switchback.generation)
@@ -2968,8 +3042,16 @@ class Context:
         if period is None:
             return
         epoch.periods.add(period)
+        if not defer:
+            self._trim_switchback_periods(experiment_name, period)
+
+    def _trim_switchback_periods(self, experiment_name, keep):
+        # Caller holds the context write lock.
+        epoch = self._switchback_epochs.get(experiment_name)
+        if epoch is None:
+            return
         while len(epoch.periods) > _SWITCHBACK_RETAINED_PERIODS:
-            evicted = min(p for p in epoch.periods if p != period)
+            evicted = min(p for p in epoch.periods if p != keep)
             epoch.periods.discard(evicted)
             self.assignment_cache.pop(
                 _switchback_slot_key(experiment_name, evicted), None)

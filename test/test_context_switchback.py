@@ -4924,7 +4924,8 @@ class SwitchbackHookScopeTest(SwitchbackTestCase):
                 self.assertEqual([], self.published_exposures(context))
 
     def test_a_nested_hook_restores_the_outer_forwarding_record(self):
-        # Both exposures are kept.
+        # The hook refreshes exp_sb to a unit definition and forwards its
+        # view unchanged after a nested hook ran: both exposures are kept.
         self.clock.now = ANCHOR + 5
         context = self.create_context([switchback(),
                                        switchback(2, "exp_sb2")])
@@ -5242,6 +5243,7 @@ class NonFiniteUnitExposureTest(SwitchbackTestCase):
 
         shapes = {"native": None, "subclass": subclass_copy,
                   "wrapper": lambda a: SimpleNamespace(**vars(a)),
+                  # Not an SDK slot, so an ordinary assignment.
                   "foreign-slot": lambda a: SimpleNamespace(
                       **dict(vars(a), switchback_slot=object()))}
         for (name, shape), value in ((s, v) for s in shapes.items()

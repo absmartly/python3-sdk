@@ -1957,7 +1957,10 @@ class Context:
             self.context_lock.acquire_write()
             for name, key, slot, replaced in installs:
                 epoch = self._switchback_epochs.get(name)
-                if epoch is not None and slot._period is not None:
+                # Only the epoch the slot was installed in holds its count:
+                # a refresh may have replaced it meanwhile.
+                if epoch is not None and slot._period is not None and \
+                        epoch.generation == slot.switchback_generation:
                     left = epoch.pending.get(slot._period, 0) - 1
                     if left > 0:
                         epoch.pending[slot._period] = left

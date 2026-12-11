@@ -1044,6 +1044,10 @@ MUTANTS = [
     ("pending-period-not-marked", CONTEXT,
      "                    pending[period] = pending.get(period, 0) + 1\n",
      "                    pass\n"),
+    ("pending-released-on-a-replaced-epoch", CONTEXT,
+     "                if epoch is not None and slot._period is not None and \\\n"
+     "                        epoch.generation == slot.switchback_generation:\n",
+     "                if epoch is not None and slot._period is not None:\n"),
     ("pending-period-never-released", CONTEXT,
      "                    left = epoch.pending.get(slot._period, 0) - 1\n",
      "                    left = epoch.pending.get(slot._period, 0)\n"),

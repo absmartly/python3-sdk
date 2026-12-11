@@ -7960,6 +7960,53 @@ class DiscardedLookupTest(SwitchbackTestCase):
         for periods, pending in observed:
             self.assertEqual([], pending, observed)
 
+    def test_a_read_settling_after_a_refresh_leaves_the_new_epoch_alone(
+            self):
+        # Thread A's override looks period 1 up (old epoch), then a refresh
+        # to a new iteration replaces the epoch. Thread B's override looks
+        # period 1 up in the new epoch and waits. When A settles, B's
+        # pending count on the new epoch must stay held.
+        import threading
+
+        a_looked = threading.Event()
+        refreshed = threading.Event()
+        b_looked = threading.Event()
+        a_done = threading.Event()
+        seen = []
+
+        class Paired(Context):
+            def get_assignment(self, name, exposed_at=None):
+                if name != "exp_sb":
+                    return super().get_assignment(name, exposed_at)
+                who = threading.current_thread().name
+                super().get_assignment(name, exposed_at=ANCHOR + HOUR + 9)
+                if who == "A":
+                    a_looked.set()
+                    refreshed.wait(10)
+                elif who == "B":
+                    b_looked.set()
+                    a_done.wait(10)
+                    seen.append(dict(
+                        self._switchback_epochs["exp_sb"].pending))
+                return super().get_assignment(name, exposed_at=ANCHOR + 7)
+
+        self.clock.now = ANCHOR + 20
+        context = self.subclass_context(Paired, [switchback()])
+        a = threading.Thread(
+            target=lambda: context.get_treatment("exp_sb"), name="A")
+        a.start()
+        self.assertTrue(a_looked.wait(10))
+        self.refresh_to(context, switchback(iteration=2))
+        b = threading.Thread(
+            target=lambda: context.peek_treatment("exp_sb"), name="B")
+        b.start()
+        self.assertTrue(b_looked.wait(10))
+        refreshed.set()
+        a.join(10)
+        a_done.set()
+        b.join(10)
+        self.assertEqual([{1: 1}], seen)
+        self.assertEqual({}, context._switchback_epochs["exp_sb"].pending)
 
 class DegradedDefinitionDiagnosticTest(SwitchbackTestCase):
     def warnings_for(self, *definitions):

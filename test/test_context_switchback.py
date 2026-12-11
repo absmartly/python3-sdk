@@ -7183,10 +7183,11 @@ class Review4264ab3Test(SwitchbackTestCase):
     def test_an_untimed_loser_leaves_the_walks_reading_to_the_next(self):
         # exp_unit's override returns strict looked up untimed inside its
         # nested peek of inner (as the slot or a copy), which then looks
-        # exp_sb up at an explicit +2H+9: strict's time is the nested
-        # read's, and it loses. The walk takes no reading there, so alias's
-        # override peek of exp_sb reads first (H-1) and the walk reads for
-        # target afterwards (+H+7): target is served and exposed in period 1.
+        # exp_sb up at an explicit +2H+9: strict's time (+5) is the
+        # nested read's, and it loses. The walk takes no reading there, so
+        # alias's override peek of exp_sb reads first (H-1) and the walk
+        # reads for target afterwards (+H+7): target is served and exposed
+        # in period 1.
         import copy
 
         arms = [{"name": "A", "config": None}, {"name": "B", "config": None}]

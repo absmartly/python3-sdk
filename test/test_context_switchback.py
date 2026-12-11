@@ -6483,14 +6483,15 @@ class Review4264ab3Test(SwitchbackTestCase):
                     [("exp_sb3", EXPECTED_2_ARMS[0], ANCHOR + 5)]
                 self.assertEqual(expected, published)
 
-    def walk_readings(self, cls, experiments, api, *args):
-        # Reads the clock at +5 first and at +H+7 after it; returns the
-        # read's result, the readings taken and what it published.
+    def walk_readings(self, cls, experiments, api, *args,
+                      first=(ANCHOR + 5,)):
+        # Reads the clock at `first` in turn and at +H+7 after them; returns
+        # the read's result, the readings taken and what it published.
         self.client.published.clear()
         self.clock.now = ANCHOR + 5
         context = self.subclass_context(cls, experiments)
         readings = []
-        times = iter([ANCHOR + 5])
+        times = iter(first)
 
         def millis():
             value = next(times, ANCHOR + HOUR + 7)
@@ -7117,6 +7118,118 @@ class Review4264ab3Test(SwitchbackTestCase):
                 self.assertEqual(
                     [] if api.startswith("peek") else
                     [("target", EXPECTED_2_ARMS[0], ANCHOR + 5)], published)
+
+    def test_an_explicit_loser_starts_the_walks_reading(self):
+        # exp_unit's override returns strict looked up at an explicit +H+9
+        # (inside its scope, as a copy, from a nested peek, or its own
+        # explicit lookup followed by a nested untimed one of the same
+        # slot): it loses. Its time is strict's alone (the nested lookup,
+        # at +H+5, hits the same period slot and must not make it untimed),
+        # and the walk takes its own reading right there, before alias's
+        # override peeks exp_sb. The clock reads +H+5 (the nested untimed
+        # lookup, if any), then H-1, then +H+7: target is served and
+        # exposed at the walk's reading, in period 0.
+        import copy
+
+        arms = [{"name": "A", "config": None}, {"name": "B", "config": None}]
+        experiments = [
+            unit_twin(1, "exp_unit"),
+            unit_twin(2, "alias", unitType="absent"),
+            switchback(3, "target"),
+            switchback(4, "exp_sb", variants=arms),
+            switchback(5, "strict", audienceStrict=True,
+                       audience=STRICT_GOLD_AUDIENCE, variants=arms),
+            unit_twin(6, "inner"), unit_twin(7, "inner_untimed")]
+        for shape in ("slot", "copy", "nested", "own-then-nested"):
+            stash = []
+
+            class Explicit(Context):
+                def get_assignment(self, name, exposed_at=None):
+                    if name == "inner":
+                        stash.append(super().get_assignment(
+                            "strict", exposed_at=ANCHOR + HOUR + 9))
+                        return stash[-1]
+                    if name == "inner_untimed":
+                        return super().get_assignment("strict")
+                    if name == "exp_unit":
+                        if shape == "nested":
+                            self.peek_treatment("inner")
+                            return stash[-1]
+                        slot = super().get_assignment(
+                            "strict", exposed_at=ANCHOR + HOUR + 9)
+                        if shape == "own-then-nested":
+                            self.peek_treatment("inner_untimed")
+                        return copy.copy(slot) if shape == "copy" else slot
+                    if name == "alias":
+                        self.peek_treatment("exp_sb")
+                    return super().get_assignment(name, exposed_at)
+
+            nested = shape == "own-then-nested"
+            first = (ANCHOR + HOUR + 5, ANCHOR + HOUR - 1) if nested \
+                else (ANCHOR + HOUR - 1,)
+            for api in ("get_variable_value", "peek_variable_value"):
+                with self.subTest(shape=shape, api=api):
+                    value, readings, published = self.walk_readings(
+                        Explicit, experiments, api, "sb.arm", -1,
+                        first=first)
+                    self.assertEqual(EXPECTED_2_ARMS[0], value)
+                    self.assertEqual(
+                        list(first) + [ANCHOR + HOUR + 7], readings)
+                    self.assertEqual(
+                        [] if api.startswith("peek") else
+                        [("target", EXPECTED_2_ARMS[0], ANCHOR + HOUR - 1)],
+                        published)
+
+    def test_an_untimed_loser_leaves_the_walks_reading_to_the_next(self):
+        # exp_unit's override returns strict looked up untimed inside its
+        # nested peek of inner (as the slot or a copy), which then looks
+        # exp_sb up at an explicit +2H+9: strict's time is the nested
+        # read's, and it loses. The walk takes no reading there, so alias's
+        # override peek of exp_sb reads first (H-1) and the walk reads for
+        # target afterwards (+H+7): target is served and exposed in period 1.
+        import copy
+
+        arms = [{"name": "A", "config": None}, {"name": "B", "config": None}]
+        experiments = [
+            unit_twin(1, "exp_unit"),
+            unit_twin(2, "alias", unitType="absent"),
+            switchback(3, "target"),
+            switchback(4, "exp_sb", variants=arms),
+            switchback(5, "strict", audienceStrict=True,
+                       audience=STRICT_GOLD_AUDIENCE, variants=arms),
+            unit_twin(6, "inner")]
+        for shape in ("slot", "copy"):
+            stash = []
+
+            class Untimed(Context):
+                def get_assignment(self, name, exposed_at=None):
+                    if name == "inner":
+                        slot = super().get_assignment("strict")
+                        stash.append(copy.copy(slot) if shape == "copy"
+                                     else slot)
+                        super().get_assignment(
+                            "exp_sb", exposed_at=ANCHOR + 2 * HOUR + 9)
+                        return slot
+                    if name == "exp_unit":
+                        self.peek_treatment("inner")
+                        return stash[-1]
+                    if name == "alias":
+                        self.peek_treatment("exp_sb")
+                    return super().get_assignment(name, exposed_at)
+
+            for api in ("get_variable_value", "peek_variable_value"):
+                with self.subTest(shape=shape, api=api):
+                    value, readings, published = self.walk_readings(
+                        Untimed, experiments, api, "sb.arm", -1,
+                        first=(ANCHOR + 5, ANCHOR + HOUR - 1))
+                    self.assertEqual(EXPECTED_2_ARMS[1], value)
+                    self.assertEqual(
+                        [ANCHOR + 5, ANCHOR + HOUR - 1, ANCHOR + HOUR + 7],
+                        readings)
+                    self.assertEqual(
+                        [] if api.startswith("peek") else
+                        [("target", EXPECTED_2_ARMS[1], ANCHOR + HOUR + 7)],
+                        published)
 
 
 if __name__ == "__main__":

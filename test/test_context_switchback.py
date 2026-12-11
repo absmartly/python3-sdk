@@ -7408,6 +7408,68 @@ class DiscardedLookupTest(SwitchbackTestCase):
                             [(e[1], e[3], e[4]) for e in
                              self.published_exposures(context)])
 
+    def test_overridden_variables_alone_keep_the_clusters_arm(self):
+        # The override changes only the variables on the copy or wrapper it
+        # returns: store-42's arm is still served and exposed at +7 (not the
+        # discarded lookup's), with the variables it set.
+        import copy
+        from types import SimpleNamespace
+
+        shapes = {"copy": copy.copy,
+                  "wrapper": lambda slot: SimpleNamespace(**vars(slot))}
+        for shape, wrap in shapes.items():
+            with self.subTest(shape=shape):
+                class Variables(Context):
+                    def get_assignment(self, name, exposed_at=None):
+                        if name == "exp_sb":
+                            super().get_assignment(
+                                name, exposed_at=ANCHOR + 9)
+                            result = wrap(super().get_assignment(
+                                name, exposed_at=ANCHOR + 7))
+                            result.variables = {"sb.arm": 42}
+                            return result
+                        return super().get_assignment(name, exposed_at)
+
+                context = self.setup_clusters(Variables)
+                expected = draw("store-42", 0, 2)
+                self.assertEqual(42, context.get_variable_value("sb.arm", -1))
+                self.assertEqual(
+                    [("exp_sb", expected, ANCHOR + 7)],
+                    [(e[1], e[3], e[4]) for e in
+                     self.published_exposures(context)])
+
+    def test_a_defensive_copy_of_the_variables_is_no_customisation(self):
+        # The override returns a copy or wrapper whose variables dict it
+        # copied (equal values) without changing anything: store-42's arm
+        # is served and exposed at +7, not the discarded lookup's.
+        import copy
+        from types import SimpleNamespace
+
+        shapes = {"copy": copy.copy,
+                  "wrapper": lambda slot: SimpleNamespace(**vars(slot))}
+        for shape, wrap in shapes.items():
+            for api, args in (("get_treatment", ("exp_sb",)),
+                              ("get_variable_value", ("sb.arm", -1))):
+                with self.subTest(shape=shape, api=api):
+                    class Defensive(Context):
+                        def get_assignment(self, name, exposed_at=None):
+                            if name == "exp_sb":
+                                super().get_assignment(
+                                    name, exposed_at=ANCHOR + 9)
+                                result = wrap(super().get_assignment(
+                                    name, exposed_at=ANCHOR + 7))
+                                result.variables = dict(result.variables)
+                                return result
+                            return super().get_assignment(name, exposed_at)
+
+                    context = self.setup_clusters(Defensive)
+                    expected = draw("store-42", 0, 2)
+                    self.assertEqual(expected, getattr(context, api)(*args))
+                    self.assertEqual(
+                        [("exp_sb", expected, ANCHOR + 7)],
+                        [(e[1], e[3], e[4]) for e in
+                         self.published_exposures(context)])
+
     def test_an_unchanged_cluster_keeps_the_slot(self):
         # The discarded +9 lookup and the returned +7 lookup give the same
         # cluster (store-42 throughout): the slot is neither retired nor

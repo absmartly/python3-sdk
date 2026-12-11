@@ -1168,9 +1168,16 @@ MUTANTS = [
      "            # Retired first",
      "            # Retired first"),
     ("discarded-seed-drops-customisation", CONTEXT,
-     "        if variant == slot.variant and variables is slot.variables:\n"
+     "        if not changed_variant and not changed_variables:\n"
      "            return resolved\n",
      "        return resolved\n"),
+    ("discarded-seed-variables-compared-by-identity", CONTEXT,
+     "        changed_variables = variables != slot.variables\n",
+     "        changed_variables = variables is not slot.variables\n"),
+    ("discarded-seed-keeps-an-unchanged-variant", CONTEXT,
+     "        if changed_variant:\n"
+     "            customised.variant = variant\n",
+     "        customised.variant = variant\n"),
     ("nested-seeds-not-merged", CONTEXT,
      "            parent[5].update(scope[5])\n",
      "            pass\n"),

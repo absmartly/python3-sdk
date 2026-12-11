@@ -1942,13 +1942,19 @@ class Context:
         resolved = self._get_switchback_assignment(slot.name, at, at)
         if resolved is None or assignment is slot:
             return assignment if resolved is None else resolved
+        # Each field the override changed (by value: a defensive copy of
+        # the slot's variables is not a change) is kept as it set it.
         variant = getattr(assignment, "variant", slot.variant)
         variables = getattr(assignment, "variables", slot.variables)
-        if variant == slot.variant and variables is slot.variables:
+        changed_variant = variant != slot.variant
+        changed_variables = variables != slot.variables
+        if not changed_variant and not changed_variables:
             return resolved
         customised = copy.copy(resolved)
-        customised.variant = variant
-        customised.variables = variables
+        if changed_variant:
+            customised.variant = variant
+        if changed_variables:
+            customised.variables = variables
         return customised
 
     def get_variable_keys(self):

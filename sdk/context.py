@@ -303,6 +303,12 @@ def _close_scope(scope, scopes, assignment):
         for slot, lookup in lookups.items():
             if slot not in parent[2]:
                 parent[2][slot] = lookup
+        if scope[5] is not None:
+            # A cluster a nested read seeded is the enclosing read's to
+            # discard too (see _unseed_discarded).
+            if parent[5] is None:
+                parent[5] = {}
+            parent[5].update(scope[5])
         if parent[3] is None:
             parent[3] = []
         parent[3].append(scope)
@@ -1896,21 +1902,37 @@ class Context:
 
     def _unseed_discarded(self, scope, assignment, at):
         # The returned lookup is the read's one resolution (Java and JS take
-        # one reading per read). If another lookup in this scope, which the
-        # override discarded, first resolved the returned slot's cluster,
-        # that lookup leaves no trace: the slot is resolved again at the
-        # returned lookup's time, so its cluster, arm and exposure time all
-        # come from that one reading.
+        # one reading per read). If another lookup in this scope (or a
+        # nested read it made), which the override discarded, first read
+        # the returned slot's cluster and the attributes select another
+        # cluster at the returned time, that lookup leaves no trace: the
+        # slot is retired (unless already exposed) and resolved again at
+        # the returned time, so its cluster, arm and exposure time all come
+        # from that one reading. A variant or variables the override set
+        # on a copy or wrapper it returns are kept.
         seeds = scope[5]
         slot = _switchback_slot(assignment) if seeds is not None else None
         if slot is None or at is None:
             return assignment
-        seeded_at = seeds.get(slot.switchback_serving)
+        serving = slot.switchback_serving
+        seeded_at = seeds.get(serving)
         if seeded_at is None or seeded_at == at:
             return assignment
         try:
             self.context_lock.acquire_write()
-            if slot.exposed.value:
+            experiment = self.get_experiment(slot.name)
+            if experiment is None or experiment.switchback is None or \
+                    experiment.switchback.generation != \
+                    slot.switchback_generation:
+                return assignment
+            current = self._resolve_switchback_serving(experiment, at)
+            if (current.status, current.unit_type, current.cluster_key) == \
+                    (serving.status, serving.unit_type, serving.cluster_key):
+                return assignment
+            # Retired first (context_lock, then event_lock, as set_unit):
+            # neither this read nor a copy of the slot kept elsewhere can
+            # expose it once it is replaced.
+            if not self._retire(slot):
                 return assignment
             key = _switchback_slot_key(slot.name, slot._period)
             if self.assignment_cache.get(key) is slot:
@@ -1918,7 +1940,16 @@ class Context:
         finally:
             self.context_lock.release_write()
         resolved = self._get_switchback_assignment(slot.name, at, at)
-        return assignment if resolved is None else resolved
+        if resolved is None or assignment is slot:
+            return assignment if resolved is None else resolved
+        variant = getattr(assignment, "variant", slot.variant)
+        variables = getattr(assignment, "variables", slot.variables)
+        if variant == slot.variant and variables is slot.variables:
+            return resolved
+        customised = copy.copy(resolved)
+        customised.variant = variant
+        customised.variables = variables
+        return customised
 
     def get_variable_keys(self):
         """Map each variable key to the name of one experiment defining it.

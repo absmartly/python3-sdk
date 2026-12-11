@@ -893,8 +893,10 @@ MUTANTS = [
     ("direct-queue-ignores-the-schedule", CONTEXT,
      "            if experiment is None or experiment.switchback is None or \\\n"
      "                    experiment.switchback.generation != \\\n"
-     "                    slot.switchback_generation:\n",
-     "            if experiment is None or experiment.switchback is None:\n"),
+     "                    slot.switchback_generation:\n"
+     "                # Removed, now a unit experiment",
+     "            if experiment is None or experiment.switchback is None:\n"
+     "                # Removed, now a unit experiment"),
     ("legacy-forwarding-uses-every-unit", CONTEXT,
      "        linked = slot._linked_types\n"
      "        if linked is None:\n",
@@ -1145,20 +1147,33 @@ MUTANTS = [
      "                        candidate_at = now if now is not None "
      "else handed\n"),
     ("discarded-lookup-seeds-the-period", CONTEXT,
-     "        seeded_at = seeds.get(slot.switchback_serving)\n",
+     "        seeded_at = seeds.get(serving)\n",
      "        seeded_at = None\n"),
     ("discarded-seed-not-recorded", CONTEXT,
      "                    scope[5][cached_serving] = now\n",
      "                    pass\n"),
-    ("discarded-seed-unseeded-after-exposure", CONTEXT,
-     "            if slot.exposed.value:\n"
-     "                return assignment\n"
-     "            key = _switchback_slot_key(slot.name, slot._period)\n",
-     "            key = _switchback_slot_key(slot.name, slot._period)\n"),
     ("treatment-keeps-a-discarded-seed", CONTEXT,
      "                assignment = self._unseed_discarded(scope, assignment,\n"
      "                                                    scoped_at)\n",
      ""),
+    ("discarded-seed-dropped-unretired", CONTEXT,
+     "            if not self._retire(slot):\n"
+     "                return assignment\n",
+     "            if slot.exposed.value:\n"
+     "                return assignment\n"),
+    ("discarded-seed-ignores-the-cluster", CONTEXT,
+     "            if (current.status, current.unit_type, current.cluster_key) == \\\n"
+     "                    (serving.status, serving.unit_type, serving.cluster_key):\n"
+     "                return assignment\n"
+     "            # Retired first",
+     "            # Retired first"),
+    ("discarded-seed-drops-customisation", CONTEXT,
+     "        if variant == slot.variant and variables is slot.variables:\n"
+     "            return resolved\n",
+     "        return resolved\n"),
+    ("nested-seeds-not-merged", CONTEXT,
+     "            parent[5].update(scope[5])\n",
+     "            pass\n"),
     ("degraded-definition-not-reported", CONTEXT,
      "                    _warn_degraded_switchback(experiment_variables.data,\n"
      "                                              switchback)\n",

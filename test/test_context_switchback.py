@@ -7320,6 +7320,168 @@ class DiscardedLookupTest(SwitchbackTestCase):
                          [(e[1], e[3], e[4]) for e in
                           self.published_exposures(context)])
 
+    def setup_clusters(self, cls):
+        # store-42 from the period start, store-43 from +8; the read at +20.
+        self.client.published.clear()
+        self.clock.now = ANCHOR
+        context = self.subclass_context(cls, [switchback()])
+        context.set_attribute(CLUSTER_PATH, "store-42")
+        self.clock.now = ANCHOR + 8
+        context.set_attribute(CLUSTER_PATH, "store-43")
+        self.clock.now = ANCHOR + 20
+        return context
+
+    def test_a_kept_discarded_lookup_cannot_be_exposed_later(self):
+        # The override keeps its discarded +9 lookup and queues it after the
+        # read. The read replaced that slot, so the period slot is exposed
+        # once, for the returned +7 lookup.
+        import copy
+
+        kept = []
+
+        class Keep(Context):
+            def get_assignment(self, name, exposed_at=None):
+                if name == "exp_sb":
+                    kept.append(super().get_assignment(
+                        name, exposed_at=ANCHOR + 9))
+                    return copy.copy(super().get_assignment(
+                        name, exposed_at=ANCHOR + 7))
+                return super().get_assignment(name, exposed_at)
+
+        context = self.setup_clusters(Keep)
+        expected = draw("store-42", 0, 2)
+        self.assertEqual(expected, context.get_treatment("exp_sb"))
+        context.queue_exposure(kept[0])
+        self.assertTrue(kept[0].retired)
+        self.assertEqual([("exp_sb", expected, ANCHOR + 7)],
+                         [(e[1], e[3], e[4]) for e in
+                          self.published_exposures(context)])
+
+    def test_a_customised_copy_keeps_the_overrides_variant(self):
+        # The override flips the variant on the copy or wrapper it returns
+        # (built from the slot its +9 lookup seeded, so with store-43 set
+        # at +8 it flips store-43's arm). With the cluster unchanged the
+        # slot is not resolved again; with it changed the slot is resolved
+        # again for store-42 at +7. Either way the variant the override set
+        # is served and exposed at +7.
+        import copy
+        from types import SimpleNamespace
+
+        shapes = {"copy": copy.copy,
+                  "wrapper": lambda slot: SimpleNamespace(**vars(slot))}
+        for changes in (False, True):
+            for shape, wrap in shapes.items():
+                for api, args in (("get_treatment", ("exp_sb",)),
+                                  ("get_variable_value", ("sb.arm", -1))):
+                    with self.subTest(changes=changes, shape=shape, api=api):
+                        class Flip(Context):
+                            def get_assignment(self, name, exposed_at=None):
+                                if name == "exp_sb":
+                                    super().get_assignment(
+                                        name, exposed_at=ANCHOR + 9)
+                                    result = wrap(super().get_assignment(
+                                        name, exposed_at=ANCHOR + 7))
+                                    result.variant = 1 - result.variant
+                                    result.variables = \
+                                        {"sb.arm": 10 + result.variant}
+                                    return result
+                                return super().get_assignment(name,
+                                                              exposed_at)
+
+                        if changes:
+                            context = self.setup_clusters(Flip)
+                            flipped = 1 - draw("store-43", 0, 2)
+                        else:
+                            self.client.published.clear()
+                            self.clock.now = ANCHOR
+                            context = self.subclass_context(
+                                Flip, [switchback()])
+                            context.set_attribute(CLUSTER_PATH, "store-42")
+                            self.clock.now = ANCHOR + 20
+                            flipped = 1 - draw("store-42", 0, 2)
+                        self.assertEqual(
+                            flipped if api == "get_treatment"
+                            else 10 + flipped,
+                            getattr(context, api)(*args))
+                        self.assertEqual(
+                            [("exp_sb", flipped, ANCHOR + 7)],
+                            [(e[1], e[3], e[4]) for e in
+                             self.published_exposures(context)])
+
+    def test_an_unchanged_cluster_keeps_the_slot(self):
+        # The discarded +9 lookup and the returned +7 lookup give the same
+        # cluster (store-42 throughout): the slot is neither retired nor
+        # replaced, so the read serves and exposes that very slot.
+        import copy
+
+        slots = []
+
+        class Same(Context):
+            def get_assignment(self, name, exposed_at=None):
+                if name == "exp_sb":
+                    super().get_assignment(name, exposed_at=ANCHOR + 9)
+                    slots.append(super().get_assignment(
+                        name, exposed_at=ANCHOR + 7))
+                    return copy.copy(slots[-1])
+                return super().get_assignment(name, exposed_at)
+
+        self.client.published.clear()
+        self.clock.now = ANCHOR
+        context = self.subclass_context(Same, [switchback()])
+        context.set_attribute(CLUSTER_PATH, "store-42")
+        self.clock.now = ANCHOR + 20
+        expected = draw("store-42", 0, 2)
+        self.assertEqual(expected, context.get_treatment("exp_sb"))
+        self.assertFalse(slots[0].retired)
+        self.assertTrue(slots[0].exposed.value)
+        self.assertEqual([("exp_sb", expected, ANCHOR + 7)],
+                         [(e[1], e[3], e[4]) for e in
+                          self.published_exposures(context)])
+
+    def test_a_discarded_nested_read_leaves_no_trace(self):
+        # The override peeks exp_sb at +9 (store-43) in a nested read, then
+        # returns its own +7 lookup (store-42): store-42's arm is served
+        # and exposed at +7.
+        import copy
+        from types import SimpleNamespace
+
+        shapes = {"slot": lambda slot: slot, "copy": copy.copy,
+                  "wrapper": lambda slot: SimpleNamespace(**vars(slot))}
+        for nested in ("peek_treatment", "peek_variable_value"):
+            for shape, wrap in shapes.items():
+                for api, args in (("get_treatment", ("exp_sb",)),
+                                  ("get_variable_value", ("sb.arm", -1))):
+                    with self.subTest(nested=nested, shape=shape, api=api):
+                        class Nested(Context):
+                            inside = False
+
+                            def get_assignment(self, name, exposed_at=None):
+                                if name == "exp_sb" and not self.inside:
+                                    self.inside = True
+                                    try:
+                                        self.clock.now = ANCHOR + 9
+                                        if nested == "peek_treatment":
+                                            self.peek_treatment("exp_sb")
+                                        else:
+                                            self.peek_variable_value(
+                                                "sb.arm", -1)
+                                    finally:
+                                        self.inside = False
+                                        self.clock.now = ANCHOR + 20
+                                    return wrap(super().get_assignment(
+                                        name, exposed_at=ANCHOR + 7))
+                                return super().get_assignment(name,
+                                                              exposed_at)
+
+                        context = self.setup_clusters(Nested)
+                        expected = draw("store-42", 0, 2)
+                        self.assertEqual(expected,
+                                         getattr(context, api)(*args))
+                        self.assertEqual(
+                            [("exp_sb", expected, ANCHOR + 7)],
+                            [(e[1], e[3], e[4]) for e in
+                             self.published_exposures(context)])
+
 
 class DegradedDefinitionDiagnosticTest(SwitchbackTestCase):
     def warnings_for(self, *definitions):

@@ -2,6 +2,7 @@ import gzip
 import json
 import threading
 import unittest
+import warnings
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 
@@ -192,6 +193,14 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
         self.assertIsNotNone(brotli, 'neither brotli nor brotlicffi is '
                                      'importable')
 
+    def test_brotli_codec_meets_the_declared_floor(self):
+        # Older codecs decode without an output limit (urllib3 2.6+ warns
+        # "Brotli >= 1.2.0 is required to prevent decompression bombs").
+        self.assertIsNotNone(brotli)
+        version = tuple(int(part) for part in
+                        brotli.__version__.split('.')[:3])
+        self.assertGreaterEqual(version, (1, 2, 0), brotli.__version__)
+
     def test_get_advertises_gzip_and_br(self):
         self.fetch()
         header = _EncodingHandler.accept_encoding[0]
@@ -200,9 +209,11 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
 
     def test_get_decodes_a_br_response(self):
         _EncodingHandler.force = 'br'
-        response = self.fetch()
-        self.assertEqual('br', response.headers['Content-Encoding'])
-        self.assertEqual(_CONTEXT.encode('utf-8'), response.content)
+        with warnings.catch_warnings():
+            warnings.simplefilter('error')
+            response = self.fetch()
+            self.assertEqual('br', response.headers['Content-Encoding'])
+            self.assertEqual(_CONTEXT.encode('utf-8'), response.content)
 
     def test_get_decodes_a_gzip_response(self):
         _EncodingHandler.force = 'gzip'

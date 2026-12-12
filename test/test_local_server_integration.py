@@ -45,7 +45,10 @@ class _Handler(BaseHTTPRequestHandler):
         })
         payload = json.dumps(CONTEXT).encode("utf-8")
         if served == "br":
-            import brotli
+            try:
+                import brotlicffi as brotli
+            except ImportError:
+                import brotli
             payload = brotli.compress(payload)
         elif served == "gzip":
             payload = gzip.compress(payload)

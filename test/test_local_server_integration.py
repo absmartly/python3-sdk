@@ -139,6 +139,11 @@ class LocalServerIntegrationTest(unittest.TestCase):
         self.assertEqual(h.get("x-application-version"), "0")
         self.assertTrue(h.get("x-agent"))
         self.assertIn("application/json", h.get("content-type", ""))
+        # The default client advertises the same codings on every request.
+        self.assertEqual(get["headers"].get("accept-encoding"),
+                         h.get("accept-encoding"))
+        self.assertIn("br", [c.split(";")[0].strip()
+                             for c in h.get("accept-encoding", "").split(",")])
 
         body = put["body"]
         self.assertIn("hashed", body)

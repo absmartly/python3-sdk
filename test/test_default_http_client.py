@@ -1,3 +1,5 @@
+import gzip
+import json
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -7,6 +9,14 @@ import requests
 
 from sdk.default_http_client import DefaultHTTPClient
 from sdk.default_http_client_config import DefaultHTTPClientConfig
+
+try:
+    import brotlicffi as brotli
+except ImportError:
+    try:
+        import brotli
+    except ImportError:  # the gap these tests pin: no Brotli codec
+        brotli = None
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -105,6 +115,108 @@ class DefaultHTTPClientRetryTest(unittest.TestCase):
         with self.assertRaises(requests.exceptions.RetryError):
             DefaultHTTPClient(LegacyConfig()).get(self.url, {}, {})
         self.assertEqual(['GET'] * 3, _Handler.calls)
+
+
+_CONTEXT = json.dumps(
+    {'experiments': [{'id': i, 'name': 'exp_br_%d' % i, 'unitType': 'user_id'}
+                     for i in range(1, 6)]}, separators=(',', ':'))
+# _CONTEXT as brotli.compress (Brotli 1.2.0) encodes it, fixed here so the
+# server side needs no codec.
+_CONTEXT_BR = bytes.fromhex(
+    '1b0001201c07768cb38924d8ee1e21e8d5e3c98f27fd190d5e32ab2e1bb57558'
+    'bafa16991bd8e2dc773f97278e20e4821bb033c96a0fed137b68b0c57201bc3a'
+    '5746fcfdce50e4871a4f41178e210253245652dd01')
+
+
+def _accepts(header, coding):
+    # True when the Accept-Encoding header lists `coding` with q > 0.
+    for part in (header or '').split(','):
+        name, *params = [p.strip() for p in part.split(';')]
+        if name.lower() == coding:
+            q = [p[2:] for p in params if p.lower().startswith('q=')]
+            return not q or float(q[0]) > 0
+    return False
+
+
+class _EncodingHandler(BaseHTTPRequestHandler):
+    # Serves the context body in the coding the test forces, recording the
+    # request's Accept-Encoding.
+    accept_encoding = []
+    force = None
+
+    def do_GET(self):
+        _EncodingHandler.accept_encoding.append(
+            self.headers.get('Accept-Encoding'))
+        body = _CONTEXT.encode('utf-8')
+        coding = _EncodingHandler.force
+        if coding == 'br':
+            body = _CONTEXT_BR
+        elif coding == 'gzip':
+            body = gzip.compress(body)
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        if coding is not None:
+            self.send_header('Content-Encoding', coding)
+        self.send_header('Content-Length', str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
+    """The context GET advertises gzip and br and decodes either, as the
+    cross-SDK contextFetchCompression and contextFetchBrotli probes measure;
+    a response without Content-Encoding is read as before."""
+
+    def setUp(self):
+        _EncodingHandler.accept_encoding = []
+        _EncodingHandler.force = None
+        self.server = HTTPServer(('127.0.0.1', 0), _EncodingHandler)
+        threading.Thread(target=self.server.serve_forever,
+                         daemon=True).start()
+        self.url = f'http://127.0.0.1:{self.server.server_port}/v1/context'
+        self.client = DefaultHTTPClient(DefaultHTTPClientConfig())
+
+    def tearDown(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+    def fetch(self):
+        response = self.client.get(self.url, {}, {'X-API-Key': 'k'})
+        self.assertEqual(200, response.status_code)
+        return response
+
+    def test_brotli_codec_is_installed_with_the_sdk(self):
+        self.assertIsNotNone(brotli, 'neither brotli nor brotlicffi is '
+                                     'importable')
+
+    def test_get_advertises_gzip_and_br(self):
+        self.fetch()
+        header = _EncodingHandler.accept_encoding[0]
+        self.assertTrue(_accepts(header, 'gzip'), header)
+        self.assertTrue(_accepts(header, 'br'), header)
+
+    def test_get_decodes_a_br_response(self):
+        _EncodingHandler.force = 'br'
+        response = self.fetch()
+        self.assertEqual('br', response.headers['Content-Encoding'])
+        self.assertEqual(_CONTEXT.encode('utf-8'), response.content)
+
+    def test_get_decodes_a_gzip_response(self):
+        _EncodingHandler.force = 'gzip'
+        self.assertEqual(_CONTEXT.encode('utf-8'), self.fetch().content)
+
+    def test_get_reads_a_response_without_content_encoding(self):
+        response = self.fetch()
+        self.assertNotIn('Content-Encoding', response.headers)
+        self.assertEqual(_CONTEXT.encode('utf-8'), response.content)
+
+    def test_caller_accept_encoding_is_kept(self):
+        # A caller that sets its own Accept-Encoding still decides it.
+        self.client.get(self.url, {}, {'Accept-Encoding': 'identity'})
+        self.assertEqual(['identity'], _EncodingHandler.accept_encoding)
 
 
 if __name__ == '__main__':

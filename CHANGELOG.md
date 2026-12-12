@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.5.1 (unreleased)
+
+### Fixed
+- The context fetch now requests and decodes Brotli. The SDK's `requests`/`urllib3` stack sends `br` in `Accept-Encoding` and decodes `Content-Encoding: br` only when a Brotli codec is importable, and 0.5.0 did not depend on one, so a default install sent `gzip, deflate` and could never be served the smaller br body (about 24% smaller than gzip on a large context). The package now depends on `brotli >= 1.2.0` on CPython and `brotlicffi >= 1.2.0.0` on other interpreters (the codecs urllib3's own `brotli` extra installs; 1.2.0 is the first release with the bounded decompression urllib3 uses against decompression bombs). With it, `GET /context` (create and refresh) sends `Accept-Encoding: gzip, deflate, br` (plus `zstd` where urllib3 supports it, as before) and a br response decodes like a gzip one. gzip responses and responses without `Content-Encoding` are read as before. No code or public API changed. Affected: anyone using the default HTTP client whose context endpoint serves br; installs that already had `brotli` or `brotlicffi` behave as before.
+
+### Changed
+- New runtime dependency: `brotli` (CPython) or `brotlicffi` (PyPy and others). Both ship prebuilt wheels for Python 3.9+ on Linux (glibc and musl), macOS and Windows; elsewhere pip builds them from source, which needs a C compiler. The codec is process-wide for urllib3, so other `requests`/`urllib3` clients in the same process also start advertising and decoding br, and every request of the SDK's default client (including the publish `PUT`) now advertises br. A custom `HTTPClient` is unaffected.
+- The `X-Agent` header and `sdk_version` report `0.5.1`.
+
 ## 0.5.0 (2026-12-11)
 
 ### Added

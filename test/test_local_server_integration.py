@@ -1,3 +1,4 @@
+import gzip
 import json
 import threading
 import unittest
@@ -11,6 +12,21 @@ from sdk.context_config import ContextConfig
 RECORDED = []
 # The GET /context body; a test may replace it.
 CONTEXT = {"experiments": []}
+# Codings GET /context may serve, in preference order; a test may set it.
+# Each GET records the coding it served as "served".
+ENCODINGS = ["identity"]
+
+
+def _negotiate(accept_encoding):
+    accepted = {}
+    for part in (accept_encoding or "").split(","):
+        name, *params = [p.strip() for p in part.split(";")]
+        q = [p[2:] for p in params if p.lower().startswith("q=")]
+        accepted[name.lower()] = float(q[0]) if q else 1.0
+    for coding in ENCODINGS:
+        if coding == "identity" or accepted.get(coding, 0) > 0:
+            return coding
+    return "identity"
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -18,15 +34,25 @@ class _Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        headers = {k.lower(): v for k, v in self.headers.items()}
+        served = _negotiate(headers.get("accept-encoding"))
         RECORDED.append({
             "method": "GET",
             "path": self.path,
-            "headers": {k.lower(): v for k, v in self.headers.items()},
+            "headers": headers,
             "body": None,
+            "served": served,
         })
         payload = json.dumps(CONTEXT).encode("utf-8")
+        if served == "br":
+            import brotli
+            payload = brotli.compress(payload)
+        elif served == "gzip":
+            payload = gzip.compress(payload)
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
+        if served != "identity":
+            self.send_header("Content-Encoding", served)
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
@@ -70,6 +96,7 @@ class LocalServerIntegrationTest(unittest.TestCase):
         RECORDED.clear()
         CONTEXT.clear()
         CONTEXT["experiments"] = []
+        ENCODINGS[:] = ["identity"]
 
     def test_real_get_and_put_context(self):
         sdk = ABsmartly.create(
@@ -326,6 +353,64 @@ class LocalServerIntegrationTest(unittest.TestCase):
             [(e["id"], e["variant"], e["assigned"], e["audienceMismatch"])
              for e in body["exposures"]])
         context.close()
+
+    def _compressed_context_round(self, encodings, expected_served):
+        # create_context and refresh fetch the context through the default
+        # HTTP client; each body is served in the negotiated coding and must
+        # decode to the data the treatment reads.
+        ENCODINGS[:] = encodings
+        CONTEXT["experiments"] = [
+            self._experiment("exp_compressed", 1, [0, 1])]
+        sdk = ABsmartly.create(
+            endpoint=self.base_url,
+            api_key="test-api-key",
+            application="website",
+            environment="dev",
+        )
+        context_config = ContextConfig()
+        context_config.units = {"user_id": "123456789"}
+        context = sdk.create_context(context_config)
+        context.wait_until_ready()
+        self.assertFalse(context.is_failed())
+        self.assertEqual(1, context.peek_treatment("exp_compressed"))
+
+        CONTEXT["experiments"] = [
+            self._experiment("exp_compressed", 2, [1, 0])]
+        context.refresh()
+        self.assertEqual(0, context.peek_treatment("exp_compressed"))
+        context.close()
+
+        gets = [r for r in RECORDED if r["method"] == "GET"]
+        self.assertEqual(2, len(gets))
+        self.assertEqual([expected_served] * 2, [g["served"] for g in gets])
+        return [g["headers"].get("accept-encoding") for g in gets]
+
+    @staticmethod
+    def _experiment(name, iteration, split):
+        # A one-sided split decides the variant, so it tells which context
+        # body the SDK decoded; the new iteration makes refresh reassign.
+        return {
+            "id": 1, "name": name, "iteration": iteration,
+            "unitType": "user_id", "seedHi": 0, "seedLo": 0, "split": split,
+            "trafficSeedHi": 0, "trafficSeedLo": 0, "trafficSplit": [0, 1],
+            "fullOnVariant": 0, "applications": [{"name": "website"}],
+            "variants": [{"name": "A", "config": None},
+                         {"name": "B", "config": None}],
+        }
+
+    def test_context_fetch_negotiates_and_decodes_brotli(self):
+        # The cross-SDK contextFetchBrotli probe: a payload allowing
+        # br > gzip > identity is served br on create and on refresh.
+        for header in self._compressed_context_round(
+                ["br", "gzip", "identity"], "br"):
+            self.assertIn("br", [c.split(";")[0].strip()
+                                 for c in header.split(",")])
+
+    def test_context_fetch_negotiates_and_decodes_gzip(self):
+        self._compressed_context_round(["gzip", "identity"], "gzip")
+
+    def test_context_fetch_without_content_encoding(self):
+        self._compressed_context_round(["identity"], "identity")
 
 
 if __name__ == "__main__":

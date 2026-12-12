@@ -20,7 +20,15 @@ keywords = ["ABSmartly", "SDK", "Testing"]
 dependencies = [
     'requests >= 2.28.1',
     "urllib3 >= 1.26.12",
-    "jsons >= 1.6.3"
+    "jsons >= 1.6.3",
+    # Brotli codec: with it importable, requests/urllib3 add br to the
+    # context GET's Accept-Encoding and decode br responses. 1.2.0 is the
+    # first release with the bounded decompression urllib3 2.6+ uses
+    # against decompression bombs.
+    # brotli is the C extension for CPython; brotlicffi serves PyPy and
+    # other implementations, as in urllib3's own `brotli` extra.
+    'brotli >= 1.2.0; platform_python_implementation == "CPython"',
+    'brotlicffi >= 1.2.0.0; platform_python_implementation != "CPython"'
 ]
 requires-python = ">=3.9"
 

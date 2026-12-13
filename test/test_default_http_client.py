@@ -224,8 +224,7 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
         repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         dists = [d for d in importlib.metadata.distributions()
                  if (d.metadata['Name'] or '').lower() == 'absmartly'
-                 and not os.path.abspath(str(d.locate_file(''))
-                                         ).startswith(repo)]
+                 and os.path.abspath(str(d.locate_file(''))) != repo]
         if not dists:
             self.skipTest('ABSmartly is not installed outside the source')
         requires = dists[0].requires or []

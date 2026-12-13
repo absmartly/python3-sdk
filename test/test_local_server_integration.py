@@ -386,7 +386,7 @@ class LocalServerIntegrationTest(unittest.TestCase):
         context_config = ContextConfig()
         context_config.units = {"user_id": "123456789"}
         context = sdk.create_context(context_config)
-        context.wait_until_ready()
+        self._wait_ready(context)
         self.assertFalse(context.is_failed())
         self.assertEqual(1, context.peek_treatment("exp_compressed"))
 
@@ -400,6 +400,13 @@ class LocalServerIntegrationTest(unittest.TestCase):
         self.assertEqual(2, len(gets))
         self.assertEqual([expected_served] * 2, [g["served"] for g in gets])
         return [g["headers"].get("accept-encoding") for g in gets]
+
+    @staticmethod
+    def _wait_ready(context):
+        # Bounded, so a fetch that never settles fails the test instead of
+        # hanging the run.
+        if context.ready_future is not None:
+            context.ready_future.result(timeout=10)
 
     @staticmethod
     def _experiment(name, iteration, split):
@@ -440,7 +447,7 @@ class LocalServerIntegrationTest(unittest.TestCase):
         context_config = ContextConfig()
         context_config.units = {"user_id": "123456789"}
         context = sdk.create_context(context_config)
-        context.wait_until_ready()
+        self._wait_ready(context)
         self.assertTrue(context.is_ready())
         self.assertTrue(context.is_failed())
         self.assertIsInstance(context.ready_error,

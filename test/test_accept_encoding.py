@@ -14,6 +14,7 @@ class AcceptsTest(unittest.TestCase):
         self.assertFalse(accepts('gzip, deflate', 'br'))
         self.assertFalse(accepts('gzip, deflate, zstd', 'br'))
         self.assertFalse(accepts('*', 'br'))
+        self.assertFalse(accepts('gzip, xbr', 'br'))
         self.assertFalse(accepts(None, 'br'))
         self.assertFalse(accepts('', 'br'))
 

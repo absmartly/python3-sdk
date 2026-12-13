@@ -9,26 +9,20 @@ import requests
 
 from sdk.absmartly import ABsmartly
 from sdk.context_config import ContextConfig
+from test.accept_encoding import accepts
 
 
 RECORDED = []
 # The GET /context body; a test may replace it.
 CONTEXT = {"experiments": []}
 # Codings GET /context may serve, in preference order; a test may set it.
-# Each GET records the coding it served as "served".
 ENCODINGS = ["identity"]
-# When true, a br response carries a body that is not valid Brotli.
 CORRUPT_BR = False
 
 
 def _negotiate(accept_encoding):
-    accepted = {}
-    for part in (accept_encoding or "").split(","):
-        name, *params = [p.strip() for p in part.split(";")]
-        q = [p[2:] for p in params if p.lower().startswith("q=")]
-        accepted[name.lower()] = float(q[0]) if q else 1.0
     for coding in ENCODINGS:
-        if coding == "identity" or accepted.get(coding, 0) > 0:
+        if coding == "identity" or accepts(accept_encoding, coding):
             return coding
     return "identity"
 
@@ -147,11 +141,9 @@ class LocalServerIntegrationTest(unittest.TestCase):
         self.assertEqual(h.get("x-application-version"), "0")
         self.assertTrue(h.get("x-agent"))
         self.assertIn("application/json", h.get("content-type", ""))
-        # The default client advertises the same codings on every request.
         self.assertEqual(get["headers"].get("accept-encoding"),
                          h.get("accept-encoding"))
-        self.assertIn("br", [c.split(";")[0].strip()
-                             for c in h.get("accept-encoding", "").split(",")])
+        self.assertTrue(accepts(h.get("accept-encoding"), "br"))
 
         body = put["body"]
         self.assertIn("hashed", body)
@@ -371,9 +363,6 @@ class LocalServerIntegrationTest(unittest.TestCase):
         context.close()
 
     def _compressed_context_round(self, encodings, expected_served):
-        # create_context and refresh fetch the context through the default
-        # HTTP client; each body is served in the negotiated coding and must
-        # decode to the data the treatment reads.
         ENCODINGS[:] = encodings
         CONTEXT["experiments"] = [
             self._experiment("exp_compressed", 1, [0, 1])]
@@ -421,22 +410,15 @@ class LocalServerIntegrationTest(unittest.TestCase):
         }
 
     def test_context_fetch_negotiates_and_decodes_brotli(self):
-        # The cross-SDK contextFetchBrotli probe: a payload allowing
-        # br > gzip > identity is served br on create and on refresh.
+        # The cross-SDK contextFetchBrotli probe.
         for header in self._compressed_context_round(
                 ["br", "gzip", "identity"], "br"):
-            self.assertIn("br", [c.split(";")[0].strip()
-                                 for c in header.split(",")])
+            self.assertTrue(accepts(header, "br"), header)
 
     def test_context_fetch_negotiates_and_decodes_gzip(self):
         self._compressed_context_round(["gzip", "identity"], "gzip")
 
-    def test_context_fetch_of_a_corrupt_br_body_fails_the_context(self):
-        # As for a corrupt gzip body: requests raises ContentDecodingError
-        # and the context is failed (ready, with that error), never raised.
-        global CORRUPT_BR
-        CORRUPT_BR = True
-        ENCODINGS[:] = ["br", "gzip", "identity"]
+    def _create_context(self):
         sdk = ABsmartly.create(
             endpoint=self.base_url,
             api_key="test-api-key",
@@ -447,12 +429,40 @@ class LocalServerIntegrationTest(unittest.TestCase):
         context_config.units = {"user_id": "123456789"}
         context = sdk.create_context(context_config)
         self._wait_ready(context)
+        return context
+
+    def test_context_fetch_of_a_corrupt_br_body_fails_the_context(self):
+        # As for a corrupt gzip body: requests raises ContentDecodingError
+        # and the context is failed (ready, with that error), never raised.
+        global CORRUPT_BR
+        CORRUPT_BR = True
+        ENCODINGS[:] = ["br", "gzip", "identity"]
+        context = self._create_context()
         self.assertTrue(context.is_ready())
         self.assertTrue(context.is_failed())
         self.assertIsInstance(context.ready_error,
                               requests.exceptions.ContentDecodingError)
         self.assertEqual(["br"], [r["served"] for r in RECORDED
                                   if r["method"] == "GET"])
+        context.close()
+
+    def test_refresh_of_a_corrupt_br_body_raises_and_keeps_the_data(self):
+        # A failed refresh leaves the loaded context as it was: refresh()
+        # raises ContentDecodingError and the earlier data keeps serving.
+        global CORRUPT_BR
+        ENCODINGS[:] = ["br", "gzip", "identity"]
+        CONTEXT["experiments"] = [
+            self._experiment("exp_compressed", 1, [0, 1])]
+        context = self._create_context()
+        self.assertEqual(1, context.peek_treatment("exp_compressed"))
+
+        CORRUPT_BR = True
+        CONTEXT["experiments"] = [
+            self._experiment("exp_compressed", 2, [1, 0])]
+        with self.assertRaises(requests.exceptions.ContentDecodingError):
+            context.refresh()
+        self.assertFalse(context.is_failed())
+        self.assertEqual(1, context.peek_treatment("exp_compressed"))
         context.close()
 
     def test_context_fetch_without_content_encoding(self):

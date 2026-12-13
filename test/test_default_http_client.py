@@ -1,4 +1,5 @@
 import gzip
+import importlib.metadata
 import json
 import os
 import re
@@ -12,6 +13,7 @@ import requests
 
 from sdk.default_http_client import DefaultHTTPClient
 from sdk.default_http_client_config import DefaultHTTPClientConfig
+from test.accept_encoding import accepts
 
 try:
     import brotlicffi as brotli
@@ -131,19 +133,7 @@ _CONTEXT_BR = bytes.fromhex(
     '5746fcfdce50e4871a4f41178e210253245652dd01')
 
 
-def _accepts(header, coding):
-    # True when the Accept-Encoding header lists `coding` with q > 0.
-    for part in (header or '').split(','):
-        name, *params = [p.strip() for p in part.split(';')]
-        if name.lower() == coding:
-            q = [p[2:] for p in params if p.lower().startswith('q=')]
-            return not q or float(q[0]) > 0
-    return False
-
-
 class _EncodingHandler(BaseHTTPRequestHandler):
-    # Serves the context body in the coding the test forces, recording the
-    # request's Accept-Encoding.
     accept_encoding = []
     force = None
 
@@ -205,27 +195,47 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
                         brotli.__version__.split('.')[:3])
         self.assertGreaterEqual(version, (1, 2, 1), brotli.__version__)
 
-    def test_package_declares_a_brotli_codec_for_every_interpreter(self):
-        # brotli on CPython, brotlicffi elsewhere (as urllib3's `brotli`
-        # extra), each at the release fixing CVE-2026-111497; the
-        # markers are complementary, so exactly one applies. Read as text
-        # so it also runs on Python < 3.11 (no tomllib).
+    def test_package_requires_a_brotli_codec_for_every_interpreter(self):
+        # A default install (no extras) must pull in the codec: brotli on
+        # CPython, brotlicffi elsewhere (as urllib3's `brotli` extra), each
+        # at the release fixing CVE-2026-111497; the markers are
+        # complementary, so exactly one applies. Only [project].dependencies
+        # counts: the same strings under optional-dependencies do not. Read
+        # as text so it also runs on Python < 3.11 (no tomllib).
         path = os.path.join(os.path.dirname(__file__), '..',
                             'pyproject.toml')
         with open(path, encoding='utf-8') as f:
             source = f.read()
-        codecs = re.findall(r"^\s*'(brotli[^']*)'", source, re.M)
+        project = re.search(r'^\[project\]$(.*?)(?=^\[)', source,
+                            re.M | re.S).group(1)
+        dependencies = re.search(r'^dependencies\s*=\s*\[(.*?)^\]',
+                                 project, re.M | re.S).group(1)
+        codecs = re.findall(r"^\s*'(brotli[^']*)'", dependencies, re.M)
         self.assertEqual(
             ['brotli >= 1.2.1; '
              'platform_python_implementation == "CPython"',
              'brotlicffi >= 1.2.1.0; '
              'platform_python_implementation != "CPython"'], codecs)
 
+    def test_installed_package_requires_the_codec_without_extras(self):
+        # The metadata pip resolves from: the codec requirements carry only
+        # the interpreter marker, never `extra == ...`.
+        try:
+            requires = importlib.metadata.requires('ABSmartly') or []
+        except importlib.metadata.PackageNotFoundError:
+            self.skipTest('ABSmartly is not installed')
+        codecs = sorted(r for r in requires if r.startswith('brotli'))
+        self.assertEqual(
+            ['brotli>=1.2.1; '
+             'platform_python_implementation == "CPython"',
+             'brotlicffi>=1.2.1.0; '
+             'platform_python_implementation != "CPython"'], codecs)
+
     def test_get_advertises_gzip_and_br(self):
         self.fetch()
         header = _EncodingHandler.accept_encoding[0]
-        self.assertTrue(_accepts(header, 'gzip'), header)
-        self.assertTrue(_accepts(header, 'br'), header)
+        self.assertTrue(accepts(header, 'gzip'), header)
+        self.assertTrue(accepts(header, 'br'), header)
 
     def test_get_decodes_a_br_response(self):
         _EncodingHandler.force = 'br'
@@ -245,7 +255,6 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
         self.assertEqual(_CONTEXT.encode('utf-8'), response.content)
 
     def test_caller_accept_encoding_is_kept(self):
-        # A caller that sets its own Accept-Encoding still decides it.
         self.client.get(self.url, {}, {'Accept-Encoding': 'identity'})
         self.assertEqual(['identity'], _EncodingHandler.accept_encoding)
 

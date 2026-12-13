@@ -4,6 +4,10 @@
 #
 #    pip-compile pyproject.toml
 #
+# The brotli/brotlicffi lines were added by hand with their interpreter
+# markers (pip-compile on CPython would drop the brotlicffi line); keep them
+# in step with pyproject.toml when regenerating.
+#
 brotli==1.2.1 ; platform_python_implementation == "CPython"
     # via ABSmartly (pyproject.toml)
 brotlicffi==1.2.1.0 ; platform_python_implementation != "CPython"

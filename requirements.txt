@@ -4,7 +4,9 @@
 #
 #    pip-compile pyproject.toml
 #
-brotli==1.2.0
+brotli==1.2.0 ; platform_python_implementation == "CPython"
+    # via ABSmartly (pyproject.toml)
+brotlicffi==1.2.0.0 ; platform_python_implementation != "CPython"
     # via ABSmartly (pyproject.toml)
 certifi==2022.12.7
     # via requests

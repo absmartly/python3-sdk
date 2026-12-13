@@ -123,7 +123,7 @@ class DefaultHTTPClientRetryTest(unittest.TestCase):
 _CONTEXT = json.dumps(
     {'experiments': [{'id': i, 'name': 'exp_br_%d' % i, 'unitType': 'user_id'}
                      for i in range(1, 6)]}, separators=(',', ':'))
-# _CONTEXT as brotli.compress (Brotli 1.2.0) encodes it, fixed here so the
+# _CONTEXT as brotli.compress (Brotli 1.2.0) encoded it, fixed here so the
 # server side needs no codec.
 _CONTEXT_BR = bytes.fromhex(
     '1b0001201c07768cb38924d8ee1e21e8d5e3c98f27fd190d5e32ab2e1bb57558'
@@ -196,16 +196,18 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
                                      'importable')
 
     def test_brotli_codec_meets_the_declared_floor(self):
-        # Older codecs decode without an output limit (urllib3 2.6+ warns
-        # "Brotli >= 1.2.0 is required to prevent decompression bombs").
+        # Codecs before 1.2.0 decode without an output limit (urllib3 2.6+
+        # warns "Brotli >= 1.2.0 is required to prevent decompression
+        # bombs"); before 1.2.1 (brotlicffi 1.2.1.0) the decoder has an
+        # out-of-bounds write on a crafted stream (CVE-2026-111497).
         self.assertIsNotNone(brotli)
         version = tuple(int(part) for part in
                         brotli.__version__.split('.')[:3])
-        self.assertGreaterEqual(version, (1, 2, 0), brotli.__version__)
+        self.assertGreaterEqual(version, (1, 2, 1), brotli.__version__)
 
     def test_package_declares_a_brotli_codec_for_every_interpreter(self):
         # brotli on CPython, brotlicffi elsewhere (as urllib3's `brotli`
-        # extra), each at the release with bounded decompression; the
+        # extra), each at the release fixing CVE-2026-111497; the
         # markers are complementary, so exactly one applies. Read as text
         # so it also runs on Python < 3.11 (no tomllib).
         path = os.path.join(os.path.dirname(__file__), '..',
@@ -214,9 +216,9 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
             source = f.read()
         codecs = re.findall(r"^\s*'(brotli[^']*)'", source, re.M)
         self.assertEqual(
-            ['brotli >= 1.2.0; '
+            ['brotli >= 1.2.1; '
              'platform_python_implementation == "CPython"',
-             'brotlicffi >= 1.2.0.0; '
+             'brotlicffi >= 1.2.1.0; '
              'platform_python_implementation != "CPython"'], codecs)
 
     def test_get_advertises_gzip_and_br(self):

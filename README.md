@@ -22,7 +22,7 @@ setuptools~=60.2.0
 requests~=2.28.1
 urllib3~=1.26.12
 jsons~=1.6.3
-brotli>=1.2.0       # brotlicffi>=1.2.0.0 on PyPy and other non-CPython interpreters
+brotli>=1.2.1       # brotlicffi>=1.2.1.0 on PyPy and other non-CPython interpreters
 ```
 
 The Brotli codec lets the context fetch advertise and decode `br` responses

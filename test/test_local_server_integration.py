@@ -5,6 +5,8 @@ import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
+import requests
+
 from sdk.absmartly import ABsmartly
 from sdk.context_config import ContextConfig
 
@@ -15,6 +17,8 @@ CONTEXT = {"experiments": []}
 # Codings GET /context may serve, in preference order; a test may set it.
 # Each GET records the coding it served as "served".
 ENCODINGS = ["identity"]
+# When true, a br response carries a body that is not valid Brotli.
+CORRUPT_BR = False
 
 
 def _negotiate(accept_encoding):
@@ -44,7 +48,9 @@ class _Handler(BaseHTTPRequestHandler):
             "served": served,
         })
         payload = json.dumps(CONTEXT).encode("utf-8")
-        if served == "br":
+        if CORRUPT_BR and served == "br":
+            payload = b"not brotli"
+        elif served == "br":
             try:
                 import brotlicffi as brotli
             except ImportError:
@@ -100,6 +106,8 @@ class LocalServerIntegrationTest(unittest.TestCase):
         CONTEXT.clear()
         CONTEXT["experiments"] = []
         ENCODINGS[:] = ["identity"]
+        global CORRUPT_BR
+        CORRUPT_BR = False
 
     def test_real_get_and_put_context(self):
         sdk = ABsmartly.create(
@@ -416,6 +424,30 @@ class LocalServerIntegrationTest(unittest.TestCase):
 
     def test_context_fetch_negotiates_and_decodes_gzip(self):
         self._compressed_context_round(["gzip", "identity"], "gzip")
+
+    def test_context_fetch_of_a_corrupt_br_body_fails_the_context(self):
+        # As for a corrupt gzip body: requests raises ContentDecodingError
+        # and the context is failed (ready, with that error), never raised.
+        global CORRUPT_BR
+        CORRUPT_BR = True
+        ENCODINGS[:] = ["br", "gzip", "identity"]
+        sdk = ABsmartly.create(
+            endpoint=self.base_url,
+            api_key="test-api-key",
+            application="website",
+            environment="dev",
+        )
+        context_config = ContextConfig()
+        context_config.units = {"user_id": "123456789"}
+        context = sdk.create_context(context_config)
+        context.wait_until_ready()
+        self.assertTrue(context.is_ready())
+        self.assertTrue(context.is_failed())
+        self.assertIsInstance(context.ready_error,
+                              requests.exceptions.ContentDecodingError)
+        self.assertEqual(["br"], [r["served"] for r in RECORDED
+                                  if r["method"] == "GET"])
+        context.close()
 
     def test_context_fetch_without_content_encoding(self):
         self._compressed_context_round(["identity"], "identity")

@@ -405,8 +405,7 @@ class LocalServerIntegrationTest(unittest.TestCase):
     def _wait_ready(context):
         # Bounded, so a fetch that never settles fails the test instead of
         # hanging the run.
-        if context.ready_future is not None:
-            context.ready_future.result(timeout=10)
+        context.wait_until_ready_async().result(timeout=10)
 
     @staticmethod
     def _experiment(name, iteration, split):

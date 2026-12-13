@@ -219,11 +219,16 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
 
     def test_installed_package_requires_the_codec_without_extras(self):
         # The metadata pip resolves from: the codec requirements carry only
-        # the interpreter marker, never `extra == ...`.
-        try:
-            requires = importlib.metadata.requires('ABSmartly') or []
-        except importlib.metadata.PackageNotFoundError:
-            self.skipTest('ABSmartly is not installed')
+        # the interpreter marker, never `extra == ...`. Read from the
+        # installed distribution, not an egg-info left in the source tree.
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        dists = [d for d in importlib.metadata.distributions()
+                 if (d.metadata['Name'] or '').lower() == 'absmartly'
+                 and not os.path.abspath(str(d.locate_file(''))
+                                         ).startswith(repo)]
+        if not dists:
+            self.skipTest('ABSmartly is not installed outside the source')
+        requires = dists[0].requires or []
         codecs = sorted(r for r in requires if r.startswith('brotli'))
         self.assertEqual(
             ['brotli>=1.2.1; '

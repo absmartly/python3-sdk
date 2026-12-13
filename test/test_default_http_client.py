@@ -1,6 +1,7 @@
 import gzip
 import json
 import os
+import re
 import threading
 import unittest
 import warnings
@@ -11,11 +12,6 @@ import requests
 
 from sdk.default_http_client import DefaultHTTPClient
 from sdk.default_http_client_config import DefaultHTTPClientConfig
-
-try:
-    import tomllib
-except ImportError:  # Python < 3.11
-    tomllib = None
 
 try:
     import brotlicffi as brotli
@@ -207,16 +203,16 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
                         brotli.__version__.split('.')[:3])
         self.assertGreaterEqual(version, (1, 2, 0), brotli.__version__)
 
-    @unittest.skipIf(tomllib is None, "tomllib requires Python 3.11")
     def test_package_declares_a_brotli_codec_for_every_interpreter(self):
         # brotli on CPython, brotlicffi elsewhere (as urllib3's `brotli`
         # extra), each at the release with bounded decompression; the
-        # markers are complementary, so exactly one applies.
+        # markers are complementary, so exactly one applies. Read as text
+        # so it also runs on Python < 3.11 (no tomllib).
         path = os.path.join(os.path.dirname(__file__), '..',
                             'pyproject.toml')
-        with open(path, 'rb') as f:
-            dependencies = tomllib.load(f)['project']['dependencies']
-        codecs = sorted(d for d in dependencies if d.startswith('brotli'))
+        with open(path, encoding='utf-8') as f:
+            source = f.read()
+        codecs = re.findall(r"^\s*'(brotli[^']*)'", source, re.M)
         self.assertEqual(
             ['brotli >= 1.2.0; '
              'platform_python_implementation == "CPython"',

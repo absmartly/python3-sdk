@@ -26,7 +26,7 @@ brotli>=1.2.1       # CPython and PyPy on Intel macOS; brotlicffi>=1.2.1.0 on ot
 ```
 
 The Brotli codec lets the context fetch advertise and decode `br` responses
-(`Accept-Encoding: gzip, deflate, br`); responses with `gzip` or no
+by adding `br` to `Accept-Encoding`; responses with `gzip` or no
 `Content-Encoding` are read as before.
 
 ## Getting Started

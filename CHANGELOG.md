@@ -12,7 +12,7 @@
   - PyPy 3.9 and 3.10 (neither codec publishes PyPy wheels for them at the patched versions) and PyPy on musl Linux: installing needs a C compiler where 0.5.0 installed from wheels.
   - Free-threaded CPython (3.13t, 3.14t): `brotli` publishes no free-threaded wheel, so installing the SDK needs a C compiler, and importing the built extension re-enables the GIL for the whole process (CPython warns `RuntimeWarning`; under `-W error` the import raises). Workaround on 3.14t: also install `brotlicffi >= 1.2.1.0` (it has 3.14t wheels, and urllib3 prefers it when both codecs are importable, so the GIL stays off; keep `brotli` installed, as the SDK requires it). On 3.13t, where CFFI is not supported, run with `PYTHON_GIL=0`.
   - Projects pinning their required codec below the patched minimum (`brotli >= 1.2.1` or `brotlicffi >= 1.2.1.0`, depending on the target) must raise that pin.
-  - If you independently installed `brotlicffi` on CPython, upgrade it to `brotlicffi >= 1.2.1.0` to pick up the fix for CVE-2026-111497. urllib3 can prefer that separately installed codec over `brotli`, so installing patched `brotli` alone does not ensure urllib3 uses it. The SDK leaves urllib3's decoder selection unchanged.
+  - If your platform selects `brotli` (CPython or Intel macOS PyPy) and you independently installed `brotlicffi`, upgrade it to `brotlicffi >= 1.2.1.0` to pick up the fix for CVE-2026-111497. urllib3 can prefer that separately installed codec over `brotli`, so installing patched `brotli` alone does not ensure urllib3 uses it. The SDK leaves urllib3's decoder selection unchanged.
 - The `X-Agent` header and `sdk_version` report `0.5.1`.
 
 ## 0.5.0 (2026-12-11)

@@ -4,6 +4,7 @@ import importlib.metadata
 import json
 import os
 import platform
+import re
 import sys
 import threading
 import unittest
@@ -233,15 +234,19 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
     def test_requirements_lock_pins_patched_codecs(self):
         path = os.path.join(os.path.dirname(__file__), '..',
                             'requirements.txt')
-        with open(path, encoding='utf-8') as f:
-            entries = [line.strip() for line in f
-                       if line.startswith(('brotli==', 'brotlicffi=='))]
-        self.assertEqual(len(_CODEC_REQUIREMENTS), len(entries))
         pins = {}
-        for entry in entries:
-            pin, _, marker = entry.partition(';')
-            name, version = pin.strip().split('==')
-            pins[name] = version, marker.strip()
+        with open(path, encoding='utf-8') as f:
+            for line in f:
+                match = re.match(r'^\s*(brotlicffi|brotli)(?![\w.-])',
+                                 line, re.IGNORECASE)
+                if not match:
+                    continue
+                name = match[1].lower()
+                self.assertNotIn(name, pins, f'Duplicate codec pin: {line}')
+                specifier, _, marker = line[match.end():].partition(';')
+                pin = re.fullmatch(r'\s*==\s*([0-9.]+)\s*', specifier)
+                self.assertIsNotNone(pin, f'Expected exact codec pin: {line}')
+                pins[name] = pin[1], marker.strip()
         self.assertEqual(set(_CODEC_REQUIREMENTS), set(pins))
         for name, (floor, marker) in _CODEC_REQUIREMENTS.items():
             with self.subTest(codec=name):

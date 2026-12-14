@@ -449,6 +449,12 @@ class LocalServerIntegrationTest(unittest.TestCase):
         self.assertEqual(["exp_compressed"], context.get_experiments())
         self.assertEqual(1, context.get_data().experiments[0].iteration)
         self.assertEqual(1, context.peek_treatment("exp_compressed"))
+        CORRUPT_BR = False
+        context.refresh_async().result(timeout=10)
+        self.assertEqual(['br', 'br', 'br'], [r['served'] for r in RECORDED
+                                               if r['method'] == 'GET'])
+        self.assertEqual(2, context.get_data().experiments[0].iteration)
+        self.assertEqual(0, context.peek_treatment("exp_compressed"))
         context.close()
 
     def test_context_fetch_without_content_encoding(self):

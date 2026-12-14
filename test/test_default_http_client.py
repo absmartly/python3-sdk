@@ -284,15 +284,15 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
             for iteration, split in [(1, [0, 1]), (1, [0, 1]), (2, [1, 0])]
         )
         probe = """
-import importlib
+import importlib.util
 import sys
 from unittest.mock import patch
 
 mode, url, *expected = sys.argv[1:]
-assert 'requests' not in sys.modules and 'urllib3' not in sys.modules
+assert not {'requests', 'urllib3', 'brotli', 'brotlicffi'} & sys.modules.keys()
 for name in ('brotli', 'brotlicffi'):
-    importlib.import_module(name)
-assert 'requests' not in sys.modules and 'urllib3' not in sys.modules
+    assert importlib.util.find_spec(name) is not None, f'Missing {name}'
+assert not {'requests', 'urllib3', 'brotli', 'brotlicffi'} & sys.modules.keys()
 if mode == 'sdk':
     from sdk import ABsmartly, ContextConfig
 

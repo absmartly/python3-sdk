@@ -371,7 +371,7 @@ class LocalServerIntegrationTest(unittest.TestCase):
 
         CONTEXT["experiments"] = [
             self._experiment("exp_compressed", 2, [1, 0])]
-        context.refresh()
+        context.refresh_async().result(timeout=10)
         self.assertEqual(["exp_compressed"], context.get_experiments())
         self.assertEqual(2, context.get_data().experiments[0].iteration)
         self.assertEqual(0, context.peek_treatment("exp_compressed"))
@@ -444,7 +444,7 @@ class LocalServerIntegrationTest(unittest.TestCase):
         CONTEXT["experiments"] = [
             self._experiment("exp_compressed", 2, [1, 0])]
         with self.assertRaises(requests.exceptions.ContentDecodingError):
-            context.refresh()
+            context.refresh_async().result(timeout=10)
         self.assertFalse(context.is_failed())
         self.assertEqual(["exp_compressed"], context.get_experiments())
         self.assertEqual(1, context.get_data().experiments[0].iteration)

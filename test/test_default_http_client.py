@@ -5,6 +5,7 @@ import json
 import os
 import platform
 import re
+import subprocess
 import sys
 import threading
 import unittest
@@ -17,6 +18,11 @@ import requests
 from sdk.default_http_client import DefaultHTTPClient
 from sdk.default_http_client_config import DefaultHTTPClientConfig
 from test.accept_encoding import accepts
+
+try:
+    from packaging.version import Version
+except ImportError:
+    Version = None
 
 # Pin the complete markers so neither the package nor the lock can change
 # the codec selected on Intel macOS PyPy independently of the other.
@@ -205,12 +211,13 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
     def test_brotli_codec_is_installed_with_the_sdk(self):
         importlib.import_module(_required_codec())
 
+    @unittest.skipIf(Version is None, "packaging test dependency not installed")
     def test_brotli_codec_meets_the_declared_floor(self):
         # urllib3 may independently prefer a separately installed codec.
         name = _required_codec()
         version = importlib.metadata.version(name)
         floor, _ = _CODEC_REQUIREMENTS[name]
-        self.assertGreaterEqual(_version_parts(version), _version_parts(floor))
+        self.assertGreaterEqual(Version(version), Version(floor))
 
     def test_installed_package_requires_the_codec_without_extras(self):
         # A default install (no extras) must pull in a patched codec
@@ -254,6 +261,29 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
                 self.assertGreaterEqual(_version_parts(version),
                                         _version_parts(floor))
                 self.assertEqual(marker, locked_marker)
+
+    @unittest.skipUnless(os.environ.get('SDK_TEST_BOTH_BROTLI_CODECS') == '1',
+                         'requires the isolated dual-codec test environment')
+    def test_sdk_preserves_decoder_and_negotiation_with_both_codecs(self):
+        probe = """
+import brotli
+import brotlicffi
+import requests
+import urllib3.response
+
+before = urllib3.response.brotli
+assert before is brotlicffi, before
+header = requests.Session().headers['Accept-Encoding']
+assert 'br' in [token.strip() for token in header.split(',')], header
+
+from sdk.default_http_client import DefaultHTTPClient
+from sdk.default_http_client_config import DefaultHTTPClientConfig
+
+with DefaultHTTPClient(DefaultHTTPClientConfig()).http_client as session:
+    assert session.headers['Accept-Encoding'] == header
+assert urllib3.response.brotli is before
+"""
+        subprocess.run([sys.executable, '-c', probe], check=True, timeout=10)
 
     def test_get_advertises_gzip_and_br(self):
         self.fetch()

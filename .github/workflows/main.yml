@@ -16,7 +16,7 @@ jobs:
           python -m venv venv_python3-sdk
           VIRTUAL_ENV_DISABLE_PROMPT=1 source venv_python3-sdk/bin/activate
           pip install .
-          pip install build
+          pip install build packaging
           python -m build
 
       - name: Run Tests
@@ -29,4 +29,13 @@ jobs:
           source venv_python3-sdk/bin/activate
           tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP"
           cd "$RUNNER_TEMP"/absmartly-*/
-          python -m unittest -q test.test_default_http_client.DefaultHTTPClientContentEncodingTest.test_requirements_lock_pins_patched_codecs
+          python -m unittest -q \
+            test.test_default_http_client.DefaultHTTPClientContentEncodingTest.test_requirements_lock_pins_patched_codecs \
+            test.test_local_server_integration
+
+      - name: Check decoder selection with both codecs
+        run: |
+          python -m venv "$RUNNER_TEMP/dual-codec"
+          "$RUNNER_TEMP/dual-codec/bin/python" -m pip install . 'brotlicffi>=1.2.1.0'
+          SDK_TEST_BOTH_BROTLI_CODECS=1 "$RUNNER_TEMP/dual-codec/bin/python" -m unittest -q \
+            test.test_default_http_client.DefaultHTTPClientContentEncodingTest.test_sdk_preserves_decoder_and_negotiation_with_both_codecs

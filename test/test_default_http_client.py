@@ -265,25 +265,41 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('SDK_TEST_BOTH_BROTLI_CODECS') == '1',
                          'requires the isolated dual-codec test environment')
     def test_sdk_preserves_decoder_and_negotiation_with_both_codecs(self):
+        _EncodingHandler.force = 'br'
         probe = """
-import brotli
+import sys
+from unittest.mock import patch
+
 import brotlicffi
 import requests
 import urllib3.response
 
-before = urllib3.response.brotli
-assert before is brotlicffi, before
-header = requests.Session().headers['Accept-Encoding']
-assert 'br' in [token.strip() for token in header.split(',')], header
+url = sys.argv[1]
+assert urllib3.response.brotli is brotlicffi
+with patch.object(brotlicffi, 'Decompressor',
+                  wraps=brotlicffi.Decompressor) as decoder:
+    with requests.Session() as session:
+        baseline = session.get(url, timeout=5)
+    baseline.raise_for_status()
+    assert decoder.called, 'Requests did not use the selected codec'
+    decoder.reset_mock()
 
-from sdk.default_http_client import DefaultHTTPClient
-from sdk.default_http_client_config import DefaultHTTPClientConfig
+    from sdk.default_http_client import DefaultHTTPClient
+    from sdk.default_http_client_config import DefaultHTTPClientConfig
 
-with DefaultHTTPClient(DefaultHTTPClientConfig()).http_client as session:
-    assert session.headers['Accept-Encoding'] == header
-assert urllib3.response.brotli is before
+    client = DefaultHTTPClient(DefaultHTTPClientConfig())
+    with client.http_client:
+        response = client.get(url, {}, {})
+    response.raise_for_status()
+    assert decoder.called, 'SDK did not use the upstream-selected codec'
+    assert response.content == baseline.content
+assert urllib3.response.brotli is brotlicffi
 """
-        subprocess.run([sys.executable, '-c', probe], check=True, timeout=10)
+        subprocess.run([sys.executable, '-c', probe, self.url],
+                       check=True, timeout=15)
+        baseline, sdk = _EncodingHandler.accept_encoding
+        self.assertTrue(accepts(baseline, 'br'), baseline)
+        self.assertEqual(baseline, sdk)
 
     def test_get_advertises_gzip_and_br(self):
         self.fetch()

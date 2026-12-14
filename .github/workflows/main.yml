@@ -33,12 +33,13 @@ jobs:
             test.test_default_http_client.DefaultHTTPClientContentEncodingTest.test_requirements_lock_pins_patched_codecs \
             test.test_local_server_integration
 
-      - name: Check decoder selection with both codecs
+      - name: Check decoder selection with both codecs over HTTP and HTTPS
         run: |
           python -m venv "$RUNNER_TEMP/dual-codec"
           "$RUNNER_TEMP/dual-codec/bin/python" -m pip install . 'brotlicffi>=1.2.1.0'
           SDK_TEST_BOTH_BROTLI_CODECS=1 "$RUNNER_TEMP/dual-codec/bin/python" -m unittest -q \
-            test.test_default_http_client.DefaultHTTPClientContentEncodingTest.test_sdk_preserves_decoder_and_negotiation_with_both_codecs
+            test.test_default_http_client.DefaultHTTPClientContentEncodingTest.test_sdk_preserves_decoder_and_negotiation_with_both_codecs \
+            test.test_default_http_client.DefaultHTTPClientContentEncodingTest.test_sdk_preserves_decoder_and_negotiation_over_https
 
           "$RUNNER_TEMP/dual-codec/bin/python" -m pip install 'requests==2.28.1' 'urllib3==1.26.12'
           SDK_TEST_BOTH_BROTLI_CODECS=1 "$RUNNER_TEMP/dual-codec/bin/python" -m unittest -q \

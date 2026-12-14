@@ -5,13 +5,17 @@ import json
 import os
 import platform
 import re
+import shutil
+import ssl
 import subprocess
 import sys
+import tempfile
 import threading
 import unittest
 import warnings
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import requests
 
@@ -269,6 +273,38 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('SDK_TEST_BOTH_BROTLI_CODECS') == '1',
                          'requires the isolated dual-codec test environment')
     def test_sdk_preserves_decoder_and_negotiation_with_both_codecs(self):
+        self._compare_codec_selection(self.url.removesuffix('/v1/context'))
+
+    @unittest.skipUnless(os.environ.get('SDK_TEST_BOTH_BROTLI_CODECS') == '1',
+                         'requires the isolated dual-codec test environment')
+    def test_sdk_preserves_decoder_and_negotiation_over_https(self):
+        openssl = shutil.which('openssl')
+        self.assertIsNotNone(openssl, 'the dual-codec CI lane needs openssl')
+        with tempfile.TemporaryDirectory() as directory:
+            cert = os.path.join(directory, 'cert.pem')
+            key = os.path.join(directory, 'key.pem')
+            subprocess.run(
+                [openssl, 'req', '-x509', '-newkey', 'rsa:2048', '-nodes',
+                 '-days', '1', '-subj', '/CN=localhost', '-addext',
+                 'subjectAltName=IP:127.0.0.1', '-keyout', key, '-out', cert],
+                check=True, capture_output=True, timeout=10)
+            with HTTPServer(('127.0.0.1', 0), _EncodingHandler) as server:
+                tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+                tls.load_cert_chain(cert, key)
+                server.socket = tls.wrap_socket(server.socket,
+                                                server_side=True)
+                thread = threading.Thread(target=server.serve_forever,
+                                          daemon=True)
+                thread.start()
+                try:
+                    with patch.dict(os.environ, {'REQUESTS_CA_BUNDLE': cert}):
+                        self._compare_codec_selection(
+                            f'https://127.0.0.1:{server.server_port}')
+                finally:
+                    server.shutdown()
+                    thread.join(timeout=10)
+
+    def _compare_codec_selection(self, url):
         import brotli
 
         _EncodingHandler.force = 'br'
@@ -338,7 +374,6 @@ if expected:
 print(selected.__name__, *sorted(codecs & sys.modules.keys()))
 """
         command = [sys.executable, '-c', probe]
-        url = self.url.removesuffix('/v1/context')
         baseline_selection = subprocess.check_output(command + ['requests', url],
                                         text=True, timeout=15).split()
         for mode in ('sdk-first', 'requests-first'):

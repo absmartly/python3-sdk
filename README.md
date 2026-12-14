@@ -22,10 +22,10 @@ setuptools~=60.2.0
 requests~=2.28.1
 urllib3~=1.26.12
 jsons~=1.6.3
-brotli>=1.2.1       # CPython and PyPy on Intel macOS; brotlicffi>=1.2.1.0 on other PyPy targets and non-CPython interpreters
 ```
 
-The Brotli codec lets the context fetch advertise and decode `br` responses
+The SDK installs `brotli >= 1.2.1` on CPython and Intel macOS PyPy, and
+`brotlicffi >= 1.2.1.0` on other targets. The codec lets the context fetch advertise and decode `br` responses
 by adding `br` to `Accept-Encoding`; responses with `gzip` or no
 `Content-Encoding` are read as before.
 

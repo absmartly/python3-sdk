@@ -281,7 +281,7 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
                 'applications': [{'name': 'website'}],
                 'variants': [{'name': 'A'}, {'name': 'B'}],
             }]}).encode('utf-8'))
-            for iteration, split in [(1, [0, 1]), (1, [0, 1]), (2, [1, 0])]
+            for iteration, split in [(1, [0, 1])] + [(1, [0, 1]), (2, [1, 0])] * 2
         )
         probe = """
 import importlib.util
@@ -293,19 +293,23 @@ assert not {'requests', 'urllib3', 'brotli', 'brotlicffi'} & sys.modules.keys()
 for name in ('brotli', 'brotlicffi'):
     assert importlib.util.find_spec(name) is not None, f'Missing {name}'
 assert not {'requests', 'urllib3', 'brotli', 'brotlicffi'} & sys.modules.keys()
-if mode == 'sdk':
+if mode == 'sdk-first':
     from sdk import ABsmartly, ContextConfig
 
 import requests
 import urllib3.response
 
 selected = urllib3.response.brotli
+if mode == 'requests-first':
+    from sdk import ABsmartly, ContextConfig
+
+assert urllib3.response.brotli is selected
 assert selected.__name__ in ('brotli', 'brotlicffi')
 if expected:
     assert selected.__name__ == expected[0]
 with patch.object(selected, 'Decompressor',
                   wraps=selected.Decompressor) as decoder:
-    if mode == 'sdk':
+    if mode != 'requests':
         sdk = ABsmartly.create(endpoint=url, api_key='test',
                               application='website', environment='dev')
         config = ContextConfig()
@@ -333,10 +337,13 @@ print(selected.__name__)
         url = self.url.removesuffix('/v1/context')
         codec = subprocess.check_output(command + ['requests', url],
                                         text=True, timeout=15).strip()
-        subprocess.run(command + ['sdk', url, codec], check=True, timeout=15)
-        baseline, create, refresh = _EncodingHandler.accept_encoding
+        for mode in ('sdk-first', 'requests-first'):
+            with self.subTest(import_order=mode):
+                subprocess.run(command + [mode, url, codec], check=True,
+                               timeout=15)
+        baseline, *sdk_headers = _EncodingHandler.accept_encoding
         self.assertTrue(accepts(baseline, 'br'), baseline)
-        self.assertEqual([baseline, baseline], [create, refresh])
+        self.assertEqual([baseline] * 4, sdk_headers)
 
     def test_get_advertises_gzip_and_br(self):
         self.fetch()

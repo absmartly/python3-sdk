@@ -20,7 +20,7 @@ try:
 except ImportError:
     try:
         import brotli
-    except ImportError:  # the gap these tests pin: no Brotli codec
+    except ImportError:
         brotli = None
 
 

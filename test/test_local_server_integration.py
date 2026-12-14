@@ -13,7 +13,6 @@ from test.accept_encoding import accepts
 
 
 RECORDED = []
-# The GET /context body; a test may replace it.
 CONTEXT = {"experiments": []}
 # Codings GET /context may serve, in preference order; a test may set it.
 ENCODINGS = ["identity"]
@@ -366,16 +365,7 @@ class LocalServerIntegrationTest(unittest.TestCase):
         ENCODINGS[:] = encodings
         CONTEXT["experiments"] = [
             self._experiment("exp_compressed", 1, [0, 1])]
-        sdk = ABsmartly.create(
-            endpoint=self.base_url,
-            api_key="test-api-key",
-            application="website",
-            environment="dev",
-        )
-        context_config = ContextConfig()
-        context_config.units = {"user_id": "123456789"}
-        context = sdk.create_context(context_config)
-        self._wait_ready(context)
+        context = self._create_context()
         self.assertFalse(context.is_failed())
         self.assertEqual(1, context.peek_treatment("exp_compressed"))
 
@@ -432,8 +422,6 @@ class LocalServerIntegrationTest(unittest.TestCase):
         return context
 
     def test_context_fetch_of_a_corrupt_br_body_fails_the_context(self):
-        # As for a corrupt gzip body: requests raises ContentDecodingError
-        # and the context is failed (ready, with that error), never raised.
         global CORRUPT_BR
         CORRUPT_BR = True
         ENCODINGS[:] = ["br", "gzip", "identity"]
@@ -447,8 +435,6 @@ class LocalServerIntegrationTest(unittest.TestCase):
         context.close()
 
     def test_refresh_of_a_corrupt_br_body_raises_and_keeps_the_data(self):
-        # A failed refresh leaves the loaded context as it was: refresh()
-        # raises ContentDecodingError and the earlier data keeps serving.
         global CORRUPT_BR
         ENCODINGS[:] = ["br", "gzip", "identity"]
         CONTEXT["experiments"] = [
@@ -462,6 +448,8 @@ class LocalServerIntegrationTest(unittest.TestCase):
         with self.assertRaises(requests.exceptions.ContentDecodingError):
             context.refresh()
         self.assertFalse(context.is_failed())
+        self.assertEqual(["exp_compressed"], context.get_experiments())
+        self.assertEqual(1, context.get_data().experiments[0].iteration)
         self.assertEqual(1, context.peek_treatment("exp_compressed"))
         context.close()
 

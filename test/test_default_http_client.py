@@ -289,6 +289,7 @@ import sys
 from unittest.mock import patch
 
 mode, url, *expected = sys.argv[1:]
+codecs = {'brotli', 'brotlicffi'}
 assert not {'requests', 'urllib3', 'brotli', 'brotlicffi'} & sys.modules.keys()
 for name in ('brotli', 'brotlicffi'):
     assert importlib.util.find_spec(name) is not None, f'Missing {name}'
@@ -307,6 +308,7 @@ assert urllib3.response.brotli is selected
 assert selected.__name__ in ('brotli', 'brotlicffi')
 if expected:
     assert selected.__name__ == expected[0]
+    assert sorted(codecs & sys.modules.keys()) == expected[1:]
 with patch.object(selected, 'Decompressor',
                   wraps=selected.Decompressor) as decoder:
     if mode != 'requests':
@@ -331,16 +333,16 @@ with patch.object(selected, 'Decompressor',
         assert response.json()['experiments'][0]['iteration'] == 1
         assert decoder.called, 'Requests did not use its selected decoder'
 assert urllib3.response.brotli is selected
-print(selected.__name__)
+print(selected.__name__, *sorted(codecs & sys.modules.keys()))
 """
         command = [sys.executable, '-c', probe]
         url = self.url.removesuffix('/v1/context')
-        codec = subprocess.check_output(command + ['requests', url],
-                                        text=True, timeout=15).strip()
+        baseline_selection = subprocess.check_output(command + ['requests', url],
+                                        text=True, timeout=15).split()
         for mode in ('sdk-first', 'requests-first'):
             with self.subTest(import_order=mode):
-                subprocess.run(command + [mode, url, codec], check=True,
-                               timeout=15)
+                subprocess.run(command + [mode, url] + baseline_selection,
+                               check=True, timeout=15)
         baseline, *sdk_headers = _EncodingHandler.accept_encoding
         self.assertTrue(accepts(baseline, 'br'), baseline)
         self.assertEqual([baseline] * 4, sdk_headers)

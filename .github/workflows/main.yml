@@ -42,6 +42,16 @@ jobs:
 
           "$RUNNER_TEMP/dual-codec/bin/python" -m pip install 'requests==2.28.1' 'urllib3==1.26.12'
           SDK_TEST_BOTH_BROTLI_CODECS=1 "$RUNNER_TEMP/dual-codec/bin/python" -m unittest -q \
+            test.test_default_http_client.DefaultHTTPClientContentEncodingTest.test_sdk_preserves_decoder_and_negotiation_with_both_codecs \
+            test.test_local_server_integration.LocalServerIntegrationTest.test_real_get_and_put_context
+
+      - name: Check independently installed older codec precedence
+        run: |
+          # Compatibility check with a benign loopback fixture only; not a runtime pin.
+          python -m venv "$RUNNER_TEMP/independent-codec"
+          py="$RUNNER_TEMP/independent-codec/bin/python"
+          "$py" -m pip install . 'brotlicffi==1.2.0.0'
+          SDK_TEST_BOTH_BROTLI_CODECS=1 "$py" -m unittest -q \
             test.test_default_http_client.DefaultHTTPClientContentEncodingTest.test_sdk_preserves_decoder_and_negotiation_with_both_codecs
 
       - name: Test context fetch with brotlicffi alone

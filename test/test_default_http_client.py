@@ -2,7 +2,6 @@ import gzip
 import importlib.metadata
 import json
 import os
-import re
 import threading
 import unittest
 import warnings
@@ -195,31 +194,12 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
                         brotli.__version__.split('.')[:3])
         self.assertGreaterEqual(version, (1, 2, 1), brotli.__version__)
 
-    def test_package_requires_a_brotli_codec_for_every_interpreter(self):
-        # A default install (no extras) must pull in the codec: brotli on
-        # CPython, brotlicffi elsewhere (as urllib3's `brotli` extra), each
-        # at the release fixing CVE-2026-111497; the markers are
-        # complementary, so exactly one applies. Only [project].dependencies
-        # counts: the same strings under optional-dependencies do not. Read
-        # as text so it also runs on Python < 3.11 (no tomllib).
-        path = os.path.join(os.path.dirname(__file__), '..',
-                            'pyproject.toml')
-        with open(path, encoding='utf-8') as f:
-            source = f.read()
-        project = re.search(r'^\[project\]$(.*?)(?=^\[)', source,
-                            re.M | re.S).group(1)
-        dependencies = re.search(r'^dependencies\s*=\s*\[(.*?)^\]',
-                                 project, re.M | re.S).group(1)
-        codecs = re.findall(r"^\s*'(brotli[^']*)'", dependencies, re.M)
-        self.assertEqual(
-            ['brotli >= 1.2.1; '
-             'platform_python_implementation == "CPython"',
-             'brotlicffi >= 1.2.1.0; '
-             'platform_python_implementation != "CPython"'], codecs)
-
     def test_installed_package_requires_the_codec_without_extras(self):
-        # The metadata pip resolves from: the codec requirements carry only
-        # the interpreter marker, never `extra == ...`. Read from the
+        # A default install (no extras) must pull in a patched codec
+        # (CVE-2026-111497): brotli on CPython and on PyPy for Intel macOS
+        # (the only codec with a PyPy wheel there), brotlicffi elsewhere,
+        # as in urllib3's `brotli` extra. The markers are complementary, so
+        # exactly one applies, and neither is behind an extra. Read from the
         # installed distribution, not an egg-info left in the source tree.
         repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         dists = [d for d in importlib.metadata.distributions()
@@ -229,11 +209,17 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
             self.skipTest('ABSmartly is not installed outside the source')
         requires = dists[0].requires or []
         codecs = sorted(r for r in requires if r.startswith('brotli'))
+        intel_mac_pypy = ('platform_python_implementation == "PyPy" and '
+                          'sys_platform == "darwin" and '
+                          'platform_machine == "x86_64"')
         self.assertEqual(
-            ['brotli>=1.2.1; '
-             'platform_python_implementation == "CPython"',
+            ['brotli>=1.2.1; platform_python_implementation == "CPython" '
+             'or (' + intel_mac_pypy + ')',
              'brotlicffi>=1.2.1.0; '
-             'platform_python_implementation != "CPython"'], codecs)
+             'platform_python_implementation != "CPython" and '
+             '(platform_python_implementation != "PyPy" or '
+             'sys_platform != "darwin" or platform_machine != "x86_64")'],
+            codecs)
 
     def test_get_advertises_gzip_and_br(self):
         self.fetch()

@@ -333,6 +333,8 @@ with patch.object(selected, 'Decompressor',
         assert response.json()['experiments'][0]['iteration'] == 1
         assert decoder.called, 'Requests did not use its selected decoder'
 assert urllib3.response.brotli is selected
+if expected:
+    assert sorted(codecs & sys.modules.keys()) == expected[1:]
 print(selected.__name__, *sorted(codecs & sys.modules.keys()))
 """
         command = [sys.executable, '-c', probe]

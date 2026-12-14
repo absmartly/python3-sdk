@@ -1,7 +1,10 @@
 import gzip
+import importlib
 import importlib.metadata
 import json
 import os
+import platform
+import sys
 import threading
 import unittest
 import warnings
@@ -14,13 +17,31 @@ from sdk.default_http_client import DefaultHTTPClient
 from sdk.default_http_client_config import DefaultHTTPClientConfig
 from test.accept_encoding import accepts
 
-try:
-    import brotlicffi as brotli
-except ImportError:
-    try:
-        import brotli
-    except ImportError:
-        brotli = None
+# Pin the complete markers so neither the package nor the lock can change
+# the codec selected on Intel macOS PyPy independently of the other.
+_CODEC_REQUIREMENTS = {
+    'brotli': ('1.2.1',
+               'platform_python_implementation == "CPython" or '
+               '(platform_python_implementation == "PyPy" and '
+               'sys_platform == "darwin" and platform_machine == "x86_64")'),
+    'brotlicffi': ('1.2.1.0',
+                  'platform_python_implementation != "CPython" and '
+                  '(platform_python_implementation != "PyPy" or '
+                  'sys_platform != "darwin" or platform_machine != "x86_64")'),
+}
+
+
+def _required_codec():
+    implementation = platform.python_implementation()
+    if implementation == 'CPython' or (
+            implementation == 'PyPy' and sys.platform == 'darwin'
+            and platform.machine() == 'x86_64'):
+        return 'brotli'
+    return 'brotlicffi'
+
+
+def _version_parts(version):
+    return tuple(int(part) for part in version.split('.'))
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -181,18 +202,14 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
         return response
 
     def test_brotli_codec_is_installed_with_the_sdk(self):
-        self.assertIsNotNone(brotli, 'neither brotli nor brotlicffi is '
-                                     'importable')
+        importlib.import_module(_required_codec())
 
     def test_brotli_codec_meets_the_declared_floor(self):
-        # Codecs before 1.2.0 decode without an output limit (urllib3 2.6+
-        # warns "Brotli >= 1.2.0 is required to prevent decompression
-        # bombs"); before 1.2.1 (brotlicffi 1.2.1.0) the decoder has an
-        # out-of-bounds write on a crafted stream (CVE-2026-111497).
-        self.assertIsNotNone(brotli)
-        version = tuple(int(part) for part in
-                        brotli.__version__.split('.')[:3])
-        self.assertGreaterEqual(version, (1, 2, 1), brotli.__version__)
+        # urllib3 may independently prefer a separately installed codec.
+        name = _required_codec()
+        version = importlib.metadata.version(name)
+        floor, _ = _CODEC_REQUIREMENTS[name]
+        self.assertGreaterEqual(_version_parts(version), _version_parts(floor))
 
     def test_installed_package_requires_the_codec_without_extras(self):
         # A default install (no extras) must pull in a patched codec
@@ -209,32 +226,29 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
             self.skipTest('ABSmartly is not installed outside the source')
         requires = dists[0].requires or []
         codecs = sorted(r for r in requires if r.startswith('brotli'))
-        intel_mac_pypy = ('platform_python_implementation == "PyPy" and '
-                          'sys_platform == "darwin" and '
-                          'platform_machine == "x86_64"')
         self.assertEqual(
-            ['brotli>=1.2.1; platform_python_implementation == "CPython" '
-             'or (' + intel_mac_pypy + ')',
-             'brotlicffi>=1.2.1.0; '
-             'platform_python_implementation != "CPython" and '
-             '(platform_python_implementation != "PyPy" or '
-             'sys_platform != "darwin" or platform_machine != "x86_64")'],
-            codecs)
+            sorted(f'{name}>={floor}; {marker}' for name, (floor, marker)
+                   in _CODEC_REQUIREMENTS.items()), codecs)
 
     def test_requirements_lock_pins_patched_codecs(self):
-        # requirements.txt is edited by hand for the codecs: its pins must
-        # stay at or above the CVE-2026-111497 fixes, like pyproject.
         path = os.path.join(os.path.dirname(__file__), '..',
                             'requirements.txt')
         with open(path, encoding='utf-8') as f:
-            pins = dict(line.split(';')[0].strip().split('==')
-                        for line in f
-                        if line.startswith(('brotli==', 'brotlicffi==')))
-        floors = {'brotli': (1, 2, 1), 'brotlicffi': (1, 2, 1, 0)}
-        self.assertEqual(set(floors), set(pins))
-        for name, floor in floors.items():
-            version = tuple(int(part) for part in pins[name].split('.'))
-            self.assertGreaterEqual(version, floor, name)
+            entries = [line.strip() for line in f
+                       if line.startswith(('brotli==', 'brotlicffi=='))]
+        self.assertEqual(len(_CODEC_REQUIREMENTS), len(entries))
+        pins = {}
+        for entry in entries:
+            pin, _, marker = entry.partition(';')
+            name, version = pin.strip().split('==')
+            pins[name] = version, marker.strip()
+        self.assertEqual(set(_CODEC_REQUIREMENTS), set(pins))
+        for name, (floor, marker) in _CODEC_REQUIREMENTS.items():
+            with self.subTest(codec=name):
+                version, locked_marker = pins[name]
+                self.assertGreaterEqual(_version_parts(version),
+                                        _version_parts(floor))
+                self.assertEqual(marker, locked_marker)
 
     def test_get_advertises_gzip_and_br(self):
         self.fetch()

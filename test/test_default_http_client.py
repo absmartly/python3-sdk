@@ -163,6 +163,7 @@ _CONTEXT_BR = bytes.fromhex(
 class _EncodingHandler(BaseHTTPRequestHandler):
     accept_encoding = []
     force = None
+    br_bodies = ()
 
     def do_GET(self):
         _EncodingHandler.accept_encoding.append(
@@ -170,7 +171,9 @@ class _EncodingHandler(BaseHTTPRequestHandler):
         body = _CONTEXT.encode('utf-8')
         coding = _EncodingHandler.force
         if coding == 'br':
-            body = _CONTEXT_BR
+            index = len(_EncodingHandler.accept_encoding) - 1
+            bodies = _EncodingHandler.br_bodies
+            body = bodies[index] if bodies else _CONTEXT_BR
         elif coding == 'gzip':
             body = gzip.compress(body)
         self.send_response(200)
@@ -193,6 +196,7 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
     def setUp(self):
         _EncodingHandler.accept_encoding = []
         _EncodingHandler.force = None
+        _EncodingHandler.br_bodies = ()
         self.server = HTTPServer(('127.0.0.1', 0), _EncodingHandler)
         threading.Thread(target=self.server.serve_forever,
                          daemon=True).start()
@@ -265,48 +269,74 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
     @unittest.skipUnless(os.environ.get('SDK_TEST_BOTH_BROTLI_CODECS') == '1',
                          'requires the isolated dual-codec test environment')
     def test_sdk_preserves_decoder_and_negotiation_with_both_codecs(self):
+        import brotli
+
         _EncodingHandler.force = 'br'
+        _EncodingHandler.br_bodies = tuple(
+            brotli.compress(json.dumps({'experiments': [{
+                'id': 1, 'name': 'compressed', 'iteration': iteration,
+                'unitType': 'user_id', 'split': split, 'seedHi': 0,
+                'seedLo': 0, 'trafficSeedHi': 0, 'trafficSeedLo': 0,
+                'trafficSplit': [0, 1], 'fullOnVariant': 0,
+                'applications': [{'name': 'website'}],
+                'variants': [{'name': 'A'}, {'name': 'B'}],
+            }]}).encode('utf-8'))
+            for iteration, split in [(1, [0, 1]), (1, [0, 1]), (2, [1, 0])]
+        )
         probe = """
-import importlib.util
+import importlib
 import sys
 from unittest.mock import patch
 
-mode, url = sys.argv[1:]
+mode, url, *expected = sys.argv[1:]
+assert 'requests' not in sys.modules and 'urllib3' not in sys.modules
 for name in ('brotli', 'brotlicffi'):
-    assert importlib.util.find_spec(name) is not None, f'Missing {name}'
+    importlib.import_module(name)
 assert 'requests' not in sys.modules and 'urllib3' not in sys.modules
 if mode == 'sdk':
-    import sdk
+    from sdk import ABsmartly, ContextConfig
 
-import brotlicffi
 import requests
 import urllib3.response
 
-assert urllib3.response.brotli is brotlicffi
-with patch.object(brotlicffi, 'Decompressor',
-                  wraps=brotlicffi.Decompressor) as decoder:
+selected = urllib3.response.brotli
+assert selected.__name__ in ('brotli', 'brotlicffi')
+if expected:
+    assert selected.__name__ == expected[0]
+with patch.object(selected, 'Decompressor',
+                  wraps=selected.Decompressor) as decoder:
     if mode == 'sdk':
-        from sdk.default_http_client import DefaultHTTPClient
-        from sdk.default_http_client_config import DefaultHTTPClientConfig
-
-        client = DefaultHTTPClient(DefaultHTTPClientConfig())
-        with client.http_client:
-            response = client.get(url, {}, {})
+        sdk = ABsmartly.create(endpoint=url, api_key='test',
+                              application='website', environment='dev')
+        config = ContextConfig()
+        config.units = {'user_id': '123456789'}
+        context = sdk.create_context(config)
+        context.wait_until_ready_async().result(timeout=5)
+        assert decoder.called, 'create did not use the Requests decoder'
+        assert context.get_data().experiments[0].iteration == 1
+        assert context.peek_treatment('compressed') == 1
+        decoder.reset_mock()
+        context.refresh_async().result(timeout=5)
+        assert decoder.called, 'refresh did not use the Requests decoder'
+        assert context.get_data().experiments[0].iteration == 2
+        assert context.peek_treatment('compressed') == 0
+        context.close()
     else:
-        with requests.Session() as session:
-            response = session.get(url, timeout=5)
-    response.raise_for_status()
-    assert decoder.called, f'{mode} did not use the upstream-selected codec'
-assert urllib3.response.brotli is brotlicffi
-sys.stdout.buffer.write(response.content)
+        response = requests.get(url + '/context', timeout=5)
+        response.raise_for_status()
+        assert response.json()['experiments'][0]['iteration'] == 1
+        assert decoder.called, 'Requests did not use its selected decoder'
+assert urllib3.response.brotli is selected
+print(selected.__name__)
 """
-        bodies = [subprocess.check_output([sys.executable, '-c', probe,
-                                          mode, self.url], timeout=15)
-                  for mode in ('requests', 'sdk')]
-        self.assertEqual([_CONTEXT.encode('utf-8')] * 2, bodies)
-        baseline, sdk = _EncodingHandler.accept_encoding
+        command = [sys.executable, '-c', probe]
+        url = self.url.removesuffix('/v1/context')
+        codec = subprocess.check_output(command + ['requests', url],
+                                        text=True, timeout=15).strip()
+        subprocess.run(command + ['sdk', url, codec], check=True, timeout=15)
+        baseline, create, refresh = _EncodingHandler.accept_encoding
         self.assertTrue(accepts(baseline, 'br'), baseline)
-        self.assertEqual(baseline, sdk)
+        self.assertEqual([baseline, baseline], [create, refresh])
 
     def test_get_advertises_gzip_and_br(self):
         self.fetch()

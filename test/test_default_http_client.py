@@ -267,36 +267,43 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
     def test_sdk_preserves_decoder_and_negotiation_with_both_codecs(self):
         _EncodingHandler.force = 'br'
         probe = """
+import importlib.util
 import sys
 from unittest.mock import patch
+
+mode, url = sys.argv[1:]
+for name in ('brotli', 'brotlicffi'):
+    assert importlib.util.find_spec(name) is not None, f'Missing {name}'
+assert 'requests' not in sys.modules and 'urllib3' not in sys.modules
+if mode == 'sdk':
+    import sdk
 
 import brotlicffi
 import requests
 import urllib3.response
 
-url = sys.argv[1]
 assert urllib3.response.brotli is brotlicffi
 with patch.object(brotlicffi, 'Decompressor',
                   wraps=brotlicffi.Decompressor) as decoder:
-    with requests.Session() as session:
-        baseline = session.get(url, timeout=5)
-    baseline.raise_for_status()
-    assert decoder.called, 'Requests did not use the selected codec'
-    decoder.reset_mock()
+    if mode == 'sdk':
+        from sdk.default_http_client import DefaultHTTPClient
+        from sdk.default_http_client_config import DefaultHTTPClientConfig
 
-    from sdk.default_http_client import DefaultHTTPClient
-    from sdk.default_http_client_config import DefaultHTTPClientConfig
-
-    client = DefaultHTTPClient(DefaultHTTPClientConfig())
-    with client.http_client:
-        response = client.get(url, {}, {})
+        client = DefaultHTTPClient(DefaultHTTPClientConfig())
+        with client.http_client:
+            response = client.get(url, {}, {})
+    else:
+        with requests.Session() as session:
+            response = session.get(url, timeout=5)
     response.raise_for_status()
-    assert decoder.called, 'SDK did not use the upstream-selected codec'
-    assert response.content == baseline.content
+    assert decoder.called, f'{mode} did not use the upstream-selected codec'
 assert urllib3.response.brotli is brotlicffi
+sys.stdout.buffer.write(response.content)
 """
-        subprocess.run([sys.executable, '-c', probe, self.url],
-                       check=True, timeout=15)
+        bodies = [subprocess.check_output([sys.executable, '-c', probe,
+                                          mode, self.url], timeout=15)
+                  for mode in ('requests', 'sdk')]
+        self.assertEqual([_CONTEXT.encode('utf-8')] * 2, bodies)
         baseline, sdk = _EncodingHandler.accept_encoding
         self.assertTrue(accepts(baseline, 'br'), baseline)
         self.assertEqual(baseline, sdk)

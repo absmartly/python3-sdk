@@ -3,7 +3,7 @@
 ## 0.5.1 (unreleased)
 
 ### Fixed
-- Default installs now support Brotli context responses. Previously, a default install lacked a Brotli codec, so `requests`/`urllib3` could not negotiate and decode those responses. The required codecs start at the first versions patched for CVE-2026-111497 / GHSA-9v8h-qqgm-4m35. urllib3 2.6 and later also uses the codecs’ bounded decompression; older supported urllib3 versions decode Brotli without that limit.
+- Default installs now support Brotli context responses. Previously, a default install lacked a Brotli codec, so `requests`/`urllib3` could not negotiate and decode those responses. The required codecs start at the first versions patched for CVE-2026-111497 / GHSA-9v8h-qqgm-4m35. urllib3 2.6 and later can pass per-read output limits to compatible codecs; this is not a hard cap on an individual decode call or on the total context size. Older supported urllib3 versions decode Brotli without passing such limits.
 
 ### Changed
 - The default HTTP client now adds `br` to `Accept-Encoding` on context creation and refresh. Without a codec, 0.5.0 sent `gzip, deflate` (plus `zstd` where supported). gzip and responses without `Content-Encoding` still work as before. Other HTTP clients in the same process that detect Brotli (`requests`/`urllib3`, `httpx`, `aiohttp`) may also advertise or decode `br`. The SDK’s default publish `PUT` advertises it too, as do custom clients that use the same Requests defaults.

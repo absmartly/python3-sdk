@@ -221,6 +221,21 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
              'sys_platform != "darwin" or platform_machine != "x86_64")'],
             codecs)
 
+    def test_requirements_lock_pins_patched_codecs(self):
+        # requirements.txt is edited by hand for the codecs: its pins must
+        # stay at or above the CVE-2026-111497 fixes, like pyproject.
+        path = os.path.join(os.path.dirname(__file__), '..',
+                            'requirements.txt')
+        with open(path, encoding='utf-8') as f:
+            pins = dict(line.split(';')[0].strip().split('==')
+                        for line in f
+                        if line.startswith(('brotli==', 'brotlicffi==')))
+        floors = {'brotli': (1, 2, 1), 'brotlicffi': (1, 2, 1, 0)}
+        self.assertEqual(set(floors), set(pins))
+        for name, floor in floors.items():
+            version = tuple(int(part) for part in pins[name].split('.'))
+            self.assertGreaterEqual(version, floor, name)
+
     def test_get_advertises_gzip_and_br(self):
         self.fetch()
         header = _EncodingHandler.accept_encoding[0]

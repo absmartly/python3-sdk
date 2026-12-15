@@ -84,11 +84,14 @@ class RecordingLogger(ContextEventLogger):
     def __init__(self):
         self.events = []
         self.error_logged = threading.Event()
+        self.ready_logged = threading.Event()
 
     def handle_event(self, event_type, data):
         self.events.append((event_type, data))
         if event_type == EventType.ERROR:
             self.error_logged.set()
+        elif event_type == EventType.READY:
+            self.ready_logged.set()
 
 
 class LocalServerIntegrationTest(unittest.TestCase):
@@ -160,12 +163,13 @@ class LocalServerIntegrationTest(unittest.TestCase):
         self.assertTrue(accepts(h.get("accept-encoding"), "br"))
 
         DefaultHTTPClient(DefaultHTTPClientConfig()).post(
-            self.base_url + "/context", {}, {}, bytearray(b"{}"))
+            self.base_url + "/context", {}, {}, bytearray(b'{"probe": "sdk-post"}'))
         requests.post(self.base_url + "/context", data=b"{}", timeout=5)
         post, baseline = [r for r in RECORDED if r["method"] == "POST"]
         self.assertEqual(baseline["headers"].get("accept-encoding"),
                          post["headers"].get("accept-encoding"))
         self.assertTrue(accepts(post["headers"].get("accept-encoding"), "br"))
+        self.assertEqual({"probe": "sdk-post"}, post["body"])
 
         body = put["body"]
         self.assertIn("hashed", body)
@@ -489,6 +493,7 @@ class LocalServerIntegrationTest(unittest.TestCase):
             self._experiment("exp_compressed", 1, [0, 1])]
         logger = RecordingLogger()
         context = self._create_context(logger)
+        self.assertTrue(logger.ready_logged.wait(timeout=10))
         self.assertEqual(1, context.peek_treatment("exp_compressed"))
 
         INVALID_BR = body

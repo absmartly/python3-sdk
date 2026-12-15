@@ -200,12 +200,14 @@ class _EncodingHandler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _record_other_request(self):
-        self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        request_body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
         self.other_requests.append((self.command,
-                                    self.headers.get('Accept-Encoding')))
+                                    self.headers.get('Accept-Encoding'),
+                                    request_body))
         self.send_response(200)
         body = b'{}'
-        if self.command in ('PUT', 'POST'):
+        if (self.command in ('PUT', 'POST')
+                and accepts(self.headers.get('Accept-Encoding'), 'br')):
             self.send_header('Content-Encoding', 'br')
             body = _CONTEXT_BR
         self.send_header('Content-Length', str(len(body)))
@@ -409,11 +411,18 @@ with patch.object(selected, 'Decompressor',
             published = sdk.client.publish(PublishEvent()).result(timeout=5)
             assert published.experiments[0].name == 'exp_br_1'
             http_client = sdk.client.http_client
-            response = http_client.post(url + '/context', {}, {}, bytearray(b'{}'))
+            payload = bytearray(b'{"probe": "post"}')
+            response = http_client.post(url + '/context', {}, {}, payload)
             response.raise_for_status()
             assert response.json()['experiments'][0]['name'] == 'exp_br_1'
             http_client.get(url + '/encoding-override', {},
                             {'Accept-Encoding': 'identity'}).raise_for_status()
+            for method in (http_client.put, http_client.post):
+                response = method(url + '/context', {},
+                                  {'Accept-Encoding': 'identity'}, payload)
+                response.raise_for_status()
+                assert response.json() == {}
+                assert 'Content-Encoding' not in response.headers
         context.close()
     else:
         response = requests.get(url + '/context', timeout=5)
@@ -423,11 +432,17 @@ with patch.object(selected, 'Decompressor',
         if url.startswith('https:'):
             for method in ('PUT', 'POST'):
                 response = requests.request(method, url + '/context',
-                                            data=b'{}', timeout=5)
+                                            data=b'{"probe": "post"}', timeout=5)
                 response.raise_for_status()
                 assert response.json()['experiments'][0]['name'] == 'exp_br_1'
             requests.get(url + '/encoding-override', timeout=5,
                          headers={'Accept-Encoding': 'identity'}).raise_for_status()
+            for method in ('PUT', 'POST'):
+                response = requests.request(method, url + '/context', timeout=5,
+                                            headers={'Accept-Encoding': 'identity'},
+                                            data=b'{"probe": "post"}')
+                response.raise_for_status()
+                assert response.json() == {}
 assert urllib3.response.brotli is selected
 if expected:
     assert sorted(codecs & sys.modules.keys()) == expected[1:]
@@ -445,9 +460,14 @@ print(selected.__name__, *sorted(codecs & sys.modules.keys()))
         self.assertEqual([baseline] * 4, sdk_headers)
         if url.startswith('https:'):
             requests_methods = [('PUT', baseline), ('POST', baseline),
-                                ('GET', 'identity')]
+                                ('GET', 'identity'), ('PUT', 'identity'),
+                                ('POST', 'identity')]
             self.assertEqual(requests_methods * 3,
-                             _EncodingHandler.other_requests)
+                             [(method, encoding) for method, encoding, _
+                              in _EncodingHandler.other_requests])
+            for method, _, body in _EncodingHandler.other_requests:
+                if method == 'POST':
+                    self.assertEqual(b'{"probe": "post"}', body)
 
     def test_get_advertises_gzip_and_br(self):
         self.fetch()

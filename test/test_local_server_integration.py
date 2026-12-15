@@ -12,6 +12,7 @@ from sdk.context_config import ContextConfig
 from sdk.context_event_logger import ContextEventLogger, EventType
 from sdk.default_http_client import DefaultHTTPClient
 from sdk.default_http_client_config import DefaultHTTPClientConfig
+from sdk.json.publish_event import PublishEvent
 from test.accept_encoding import accepts
 
 
@@ -19,6 +20,7 @@ RECORDED = []
 CONTEXT = {"experiments": []}
 ENCODINGS = ["identity"]
 INVALID_BR = None
+WRITE_BR = None
 
 
 def _negotiate(accept_encoding):
@@ -70,9 +72,11 @@ class _Handler(BaseHTTPRequestHandler):
             "headers": {k.lower(): v for k, v in self.headers.items()},
             "body": json.loads(raw.decode("utf-8")) if raw else None,
         })
-        payload = b"{}"
+        payload = WRITE_BR if WRITE_BR is not None else b"{}"
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
+        if WRITE_BR is not None:
+            self.send_header("Content-Encoding", "br")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
@@ -117,8 +121,9 @@ class LocalServerIntegrationTest(unittest.TestCase):
         CONTEXT.clear()
         CONTEXT["experiments"] = []
         ENCODINGS[:] = ["identity"]
-        global INVALID_BR
+        global INVALID_BR, WRITE_BR
         INVALID_BR = None
+        WRITE_BR = None
 
     def test_real_get_and_put_context(self):
         sdk = ABsmartly.create(
@@ -184,6 +189,47 @@ class LocalServerIntegrationTest(unittest.TestCase):
         self.assertEqual(body["goals"][0]["name"], "payment")
 
         context.close()
+
+    def test_http_put_and_post_decode_brotli_acknowledgements(self):
+        from urllib3.response import brotli
+
+        global WRITE_BR
+        payload = {"experiments": [self._experiment("ack", 1, [1, 0])]}
+        WRITE_BR = brotli.compress(json.dumps(payload).encode("utf-8"))
+        sdk = ABsmartly.create(endpoint=self.base_url, api_key="test-api-key",
+                               application="website", environment="dev")
+        acknowledgement = sdk.client.publish(PublishEvent()).result(timeout=10)
+        self.assertEqual("ack", acknowledgement.experiments[0].name)
+        response = sdk.client.http_client.post(
+            self.base_url + "/context", {}, {}, bytearray(b"{}"))
+        response.raise_for_status()
+        self.assertEqual(payload, response.json())
+        self.assertEqual(["PUT", "POST"], [r["method"] for r in RECORDED])
+
+    def test_mislabeled_brotli_publish_response_requeues_goal(self):
+        global WRITE_BR
+        logger = RecordingLogger()
+        context = self._create_context(logger)
+        self.assertTrue(logger.ready_logged.wait(timeout=10))
+        context.track("payment", {"value": 99})
+
+        WRITE_BR = b'{"experiments": []}'
+        with self.assertRaises(requests.exceptions.ContentDecodingError) as raised:
+            context.publish_async().result(timeout=10)
+        errors = [data for event, data in logger.events
+                  if event == EventType.ERROR]
+        self.assertEqual([raised.exception], errors)
+        self.assertEqual(1, sum(r["method"] == "PUT" for r in RECORDED))
+
+        WRITE_BR = None
+        context.publish_async().result(timeout=10)
+        context.close()
+        writes = [r["body"] for r in RECORDED if r["method"] == "PUT"]
+        self.assertEqual(2, len(writes))
+        goal, = writes[0]["goals"]
+        self.assertEqual("payment", goal["name"])
+        self.assertEqual({"value": 99}, goal["properties"])
+        self.assertEqual(writes[0]["goals"], writes[1]["goals"])
 
     def test_caller_nulls_reach_the_wire_and_null_fields_do_not(self):
         # A real PUT /context: nulls inside attribute values and goal

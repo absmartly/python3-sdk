@@ -80,6 +80,14 @@ class _Handler(BaseHTTPRequestHandler):
 
     do_POST = do_PUT
 
+class RecordingLogger(ContextEventLogger):
+    def __init__(self):
+        self.events = []
+
+    def handle_event(self, event_type, data):
+        self.events.append((event_type, data))
+
+
 class LocalServerIntegrationTest(unittest.TestCase):
     """Hermetic integration test: a real local HTTP server on an ephemeral port,
     driven by the public SDK API so the real DefaultHTTPClient makes GET/PUT
@@ -443,11 +451,15 @@ class LocalServerIntegrationTest(unittest.TestCase):
         global INVALID_BR
         INVALID_BR = body
         ENCODINGS[:] = ["br", "gzip", "identity"]
-        context = self._create_context()
+        logger = RecordingLogger()
+        context = self._create_context(logger)
         self.assertTrue(context.is_ready())
         self.assertTrue(context.is_failed())
         self.assertIsInstance(context.ready_error,
                               requests.exceptions.ContentDecodingError)
+        errors = [data for event, data in logger.events if event == EventType.ERROR]
+        self.assertEqual(1, len(errors))
+        self.assertIs(context.ready_error, errors[0])
         self.assertEqual(["br"], [r["served"] for r in RECORDED
                                   if r["method"] == "GET"])
         context.close()
@@ -464,13 +476,6 @@ class LocalServerIntegrationTest(unittest.TestCase):
         ENCODINGS[:] = ["br", "gzip", "identity"]
         CONTEXT["experiments"] = [
             self._experiment("exp_compressed", 1, [0, 1])]
-        class RecordingLogger(ContextEventLogger):
-            def __init__(self):
-                self.events = []
-
-            def handle_event(self, event_type, data):
-                self.events.append((event_type, data))
-
         logger = RecordingLogger()
         context = self._create_context(logger)
         self.assertEqual(1, context.peek_treatment("exp_compressed"))
@@ -489,7 +494,8 @@ class LocalServerIntegrationTest(unittest.TestCase):
         self.assertEqual(1, context.peek_treatment("exp_compressed"))
         INVALID_BR = None
         context.refresh_async().result(timeout=10)
-        self.assertEqual(EventType.REFRESH, logger.events[-1][0])
+        self.assertEqual([EventType.READY, EventType.ERROR, EventType.REFRESH],
+                         [event for event, _ in logger.events])
         self.assertEqual(['br', 'br', 'br'], [r['served'] for r in RECORDED
                                                if r['method'] == 'GET'])
         self.assertEqual(2, context.get_data().experiments[0].iteration)

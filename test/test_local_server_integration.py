@@ -15,7 +15,7 @@ from test.accept_encoding import accepts
 RECORDED = []
 CONTEXT = {"experiments": []}
 ENCODINGS = ["identity"]
-CORRUPT_BR = False
+INVALID_BR = None
 
 
 def _negotiate(accept_encoding):
@@ -40,8 +40,8 @@ class _Handler(BaseHTTPRequestHandler):
             "served": served,
         })
         payload = json.dumps(CONTEXT).encode("utf-8")
-        if CORRUPT_BR and served == "br":
-            payload = b"not brotli"
+        if INVALID_BR is not None and served == "br":
+            payload = INVALID_BR
         elif served == "br":
             try:
                 import brotlicffi as brotli
@@ -98,8 +98,8 @@ class LocalServerIntegrationTest(unittest.TestCase):
         CONTEXT.clear()
         CONTEXT["experiments"] = []
         ENCODINGS[:] = ["identity"]
-        global CORRUPT_BR
-        CORRUPT_BR = False
+        global INVALID_BR
+        INVALID_BR = None
 
     def test_real_get_and_put_context(self):
         sdk = ABsmartly.create(
@@ -420,8 +420,14 @@ class LocalServerIntegrationTest(unittest.TestCase):
         return context
 
     def test_context_fetch_of_a_corrupt_br_body_fails_the_context(self):
-        global CORRUPT_BR
-        CORRUPT_BR = True
+        for body in (b'not brotli', b'{"experiments": []}'):
+            with self.subTest(body=body):
+                self._check_bad_br_create(body)
+
+    def _check_bad_br_create(self, body):
+        RECORDED.clear()
+        global INVALID_BR
+        INVALID_BR = body
         ENCODINGS[:] = ["br", "gzip", "identity"]
         context = self._create_context()
         self.assertTrue(context.is_ready())
@@ -433,14 +439,21 @@ class LocalServerIntegrationTest(unittest.TestCase):
         context.close()
 
     def test_refresh_of_a_corrupt_br_body_raises_and_keeps_the_data(self):
-        global CORRUPT_BR
+        for body in (b'not brotli', b'{"experiments": []}'):
+            with self.subTest(body=body):
+                self._check_bad_br_refresh(body)
+
+    def _check_bad_br_refresh(self, body):
+        RECORDED.clear()
+        global INVALID_BR
+        INVALID_BR = None
         ENCODINGS[:] = ["br", "gzip", "identity"]
         CONTEXT["experiments"] = [
             self._experiment("exp_compressed", 1, [0, 1])]
         context = self._create_context()
         self.assertEqual(1, context.peek_treatment("exp_compressed"))
 
-        CORRUPT_BR = True
+        INVALID_BR = body
         CONTEXT["experiments"] = [
             self._experiment("exp_compressed", 2, [1, 0])]
         with self.assertRaises(requests.exceptions.ContentDecodingError):
@@ -449,7 +462,7 @@ class LocalServerIntegrationTest(unittest.TestCase):
         self.assertEqual(["exp_compressed"], context.get_experiments())
         self.assertEqual(1, context.get_data().experiments[0].iteration)
         self.assertEqual(1, context.peek_treatment("exp_compressed"))
-        CORRUPT_BR = False
+        INVALID_BR = None
         context.refresh_async().result(timeout=10)
         self.assertEqual(['br', 'br', 'br'], [r['served'] for r in RECORDED
                                                if r['method'] == 'GET'])

@@ -314,7 +314,9 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
                     thread.join(timeout=10)
 
     def _compare_codec_selection(self, url):
-        codec = importlib.import_module(_required_codec())
+        from urllib3 import response
+
+        codec = response.brotli
 
         _EncodingHandler.force = 'br'
         _EncodingHandler.br_bodies = tuple(

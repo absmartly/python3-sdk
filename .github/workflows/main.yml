@@ -75,3 +75,13 @@ jobs:
           SDK_TEST_DEFAULT_BROTLI_HTTPS=1 "$py" -m unittest -q \
             test.test_local_server_integration \
             test.test_default_http_client.DefaultHTTPClientContentEncodingTest.test_sdk_preserves_decoder_and_negotiation_over_https
+
+      - name: Test context fetch with the locked default codec
+        run: |
+          python -m venv "$RUNNER_TEMP/locked-default-codec"
+          py="$RUNNER_TEMP/locked-default-codec/bin/python"
+          "$py" -m pip install . -r requirements.txt
+          "$py" -c 'from importlib.util import find_spec; assert find_spec("brotlicffi") is None'
+          SDK_TEST_DEFAULT_BROTLI_HTTPS=1 "$py" -m unittest -q \
+            test.test_local_server_integration \
+            test.test_default_http_client.DefaultHTTPClientContentEncodingTest.test_sdk_preserves_decoder_and_negotiation_over_https

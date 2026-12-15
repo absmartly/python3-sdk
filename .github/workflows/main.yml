@@ -34,6 +34,34 @@ jobs:
             python -m pip download --only-binary=:all: -r "$lock" -d "$wheels"
             test "$(find "$wheels" -name 'brotli-1.2.1-*.whl' | wc -l)" -eq 1
             test -z "$(find "$wheels" -iname 'brotlicffi-*' -o -iname 'brotli-*.tar.gz')"
+            # pip's target-wheel flags do not change PEP 508 marker evaluation.
+            # Select the codec for each PyPy target before downloading its wheel.
+            for target in manylinux_2_28_x86_64 macosx_10_15_x86_64; do
+              codec=$(python - "$lock" "$target" <<'PY'
+          import sys
+          from pathlib import Path
+          from packaging.requirements import Requirement
+
+          lock, target = sys.argv[1:]
+          darwin = target.startswith('macosx')
+          env = {'platform_python_implementation': 'PyPy',
+                 'sys_platform': 'darwin' if darwin else 'linux',
+                 'platform_machine': 'x86_64', 'python_version': '3.11',
+                 'python_full_version': '3.11.0', 'implementation_name': 'pypy'}
+          pins = (Requirement(line.strip()) for line in Path(lock).read_text().splitlines()
+                  if line.lstrip().lower().startswith(('brotli==', 'brotlicffi==')))
+          selected, = (pin for pin in pins if pin.marker.evaluate(env))
+          assert selected.name == ('brotli' if darwin else 'brotlicffi'), selected
+          print(f'{selected.name}{selected.specifier}')
+          PY
+              )
+              # Check the codec artifact itself; PyPy can provide CFFI natively.
+              target_wheels=$(mktemp -d)
+              python -m pip download --no-deps --only-binary=:all: \
+                --implementation pp --python-version 3.11 --abi pypy311_pp80 \
+                --platform "$target" -d "$target_wheels" "$codec"
+              test "$(find "$target_wheels" -name '*.whl' | wc -l)" -eq 1
+            done
           done
           cd "${source_dir[0]}"
           python -m unittest -q \

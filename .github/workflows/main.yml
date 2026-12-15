@@ -90,8 +90,7 @@ jobs:
           done
           cd "${source_dir[0]}"
           python -m unittest -q \
-            test.test_default_http_client.DefaultHTTPClientContentEncodingTest.test_requirements_lock_has_no_codec \
-            test.test_default_http_client.DefaultHTTPClientContentEncodingTest.test_brotli_lock_pins_patched_codecs \
+            test.test_dependencies \
             test.test_local_server_integration
 
       - name: Check decoder selection with both codecs over HTTP and HTTPS

@@ -55,6 +55,13 @@ def _version_parts(version):
     return tuple(int(part) for part in version.split('.'))
 
 
+def _lock_version_meets_floor(version, floor):
+    parts, minimum = _version_parts(version), _version_parts(floor)
+    width = max(len(parts), len(minimum))
+    return (parts + (0,) * (width - len(parts))
+            >= minimum + (0,) * (width - len(minimum)))
+
+
 class _Handler(BaseHTTPRequestHandler):
     calls = []
     status = 503
@@ -266,8 +273,8 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
         for name, (floor, marker) in _CODEC_REQUIREMENTS.items():
             with self.subTest(codec=name):
                 version, locked_marker = pins[name]
-                self.assertGreaterEqual(_version_parts(version),
-                                        _version_parts(floor))
+                self.assertTrue(_lock_version_meets_floor(version, floor),
+                                f'{version} is below {floor}')
                 self.assertEqual(marker, locked_marker)
 
     @unittest.skipUnless(os.environ.get('SDK_TEST_BOTH_BROTLI_CODECS') == '1',

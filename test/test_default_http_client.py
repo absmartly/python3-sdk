@@ -282,11 +282,13 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
     def test_sdk_preserves_decoder_and_negotiation_with_both_codecs(self):
         self._compare_codec_selection(self.url.removesuffix('/v1/context'))
 
-    @unittest.skipUnless(os.environ.get('SDK_TEST_BOTH_BROTLI_CODECS') == '1',
-                         'requires the isolated dual-codec test environment')
+    @unittest.skipUnless(
+        os.environ.get('SDK_TEST_BOTH_BROTLI_CODECS') == '1'
+        or os.environ.get('SDK_TEST_DEFAULT_BROTLI_HTTPS') == '1',
+        'requires an HTTPS test environment')
     def test_sdk_preserves_decoder_and_negotiation_over_https(self):
         openssl = shutil.which('openssl')
-        self.assertIsNotNone(openssl, 'the dual-codec CI lane needs openssl')
+        self.assertIsNotNone(openssl, 'the HTTPS test environment needs openssl')
         with tempfile.TemporaryDirectory() as directory:
             cert = os.path.join(directory, 'cert.pem')
             key = os.path.join(directory, 'key.pem')
@@ -312,11 +314,11 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
                     thread.join(timeout=10)
 
     def _compare_codec_selection(self, url):
-        import brotli
+        codec = importlib.import_module(_required_codec())
 
         _EncodingHandler.force = 'br'
         _EncodingHandler.br_bodies = tuple(
-            brotli.compress(json.dumps({'experiments': [{
+            codec.compress(json.dumps({'experiments': [{
                 'id': 1, 'name': 'compressed', 'iteration': iteration,
                 'unitType': 'user_id', 'split': split, 'seedHi': 0,
                 'seedLo': 0, 'trafficSeedHi': 0, 'trafficSeedLo': 0,
@@ -328,21 +330,26 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
         )
         probe = """
 import importlib.util
+import os
 import sys
+import warnings
 from unittest.mock import patch
 
 mode, url, *expected = sys.argv[1:]
 codecs = {'brotli', 'brotlicffi'}
 assert not {'requests', 'urllib3', 'brotli', 'brotlicffi'} & sys.modules.keys()
-for name in ('brotli', 'brotlicffi'):
-    assert importlib.util.find_spec(name) is not None, f'Missing {name}'
+if os.environ.get('SDK_TEST_BOTH_BROTLI_CODECS') == '1':
+    for name in codecs:
+        assert importlib.util.find_spec(name) is not None, f'Missing {name}'
 assert not {'requests', 'urllib3', 'brotli', 'brotlicffi'} & sys.modules.keys()
 if mode == 'sdk-first':
     from sdk import ABsmartly, ContextConfig
 
 import requests
 import urllib3.response
+from urllib3.exceptions import InsecureRequestWarning
 
+warnings.simplefilter('error', InsecureRequestWarning)
 selected = urllib3.response.brotli
 if mode == 'requests-first':
     from sdk import ABsmartly, ContextConfig

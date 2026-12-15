@@ -22,7 +22,7 @@ jobs:
       - name: Run Tests
         run: |
           source venv_python3-sdk/bin/activate
-          python -m unittest
+          SDK_TEST_DEFAULT_BROTLI_HTTPS=1 python -m unittest
 
       - name: Test packaged source distribution
         run: |

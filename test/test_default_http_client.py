@@ -423,6 +423,8 @@ with patch.object(selected, 'Decompressor',
         if url.startswith('https:'):
             from sdk.json.publish_event import PublishEvent
 
+            context.track('tls-wire-probe', {'value': 42})
+            context.publish_async().result(timeout=5)
             published = sdk.client.publish(PublishEvent()).result(timeout=5)
             assert published.experiments[0].name == 'exp_br_1'
             http_client = sdk.client.http_client
@@ -439,9 +441,13 @@ with patch.object(selected, 'Decompressor',
                 assert response.json() == {}
                 assert 'Content-Encoding' not in response.headers
 
-            def context_at(path):
+            from sdk.context_event_logger import EventType
+            from test.test_local_server_integration import RecordingLogger
+
+            def context_at(path, logger=None):
                 client = ABsmartly.create(endpoint=url + path, api_key='test',
-                                         application='website', environment='dev')
+                                         application='website', environment='dev',
+                                         event_logger=logger)
                 result = client.create_context(config)
                 result.wait_until_ready_async().result(timeout=5)
                 return result
@@ -452,13 +458,17 @@ with patch.object(selected, 'Decompressor',
                               requests.exceptions.ContentDecodingError)
             failed.close()
 
-            retained = context_at('/failed-br-refresh')
+            logger = RecordingLogger()
+            retained = context_at('/failed-br-refresh', logger)
+            assert logger.ready_logged.wait(timeout=5)
             before = retained.get_data()
             assert before.experiments[0].iteration == 1
             try:
                 retained.refresh_async().result(timeout=5)
-            except requests.exceptions.ContentDecodingError:
-                pass
+            except requests.exceptions.ContentDecodingError as error:
+                assert [event for event, _ in logger.events] == [
+                    EventType.READY, EventType.ERROR]
+                assert logger.events[-1][1] is error
             else:
                 raise AssertionError('Mislabeled HTTPS refresh succeeded')
             assert not retained.is_failed()
@@ -504,9 +514,14 @@ print(selected.__name__, *sorted(codecs & sys.modules.keys()))
             requests_methods = [('PUT', baseline), ('POST', baseline),
                                 ('GET', 'identity'), ('PUT', 'identity'),
                                 ('POST', 'identity')]
-            self.assertEqual(requests_methods * 3,
+            sdk_methods = [('PUT', baseline)] + requests_methods
+            self.assertEqual(requests_methods + sdk_methods * 2,
                              [(method, encoding) for method, encoding, _
                               in _EncodingHandler.other_requests])
+            for index in (5, 11):
+                goal, = json.loads(_EncodingHandler.other_requests[index][2])['goals']
+                self.assertEqual('tls-wire-probe', goal['name'])
+                self.assertEqual({'value': 42}, goal['properties'])
             for method, _, body in _EncodingHandler.other_requests:
                 if method == 'POST':
                     self.assertEqual(b'{"probe": "post"}', body)

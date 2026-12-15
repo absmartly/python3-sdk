@@ -1,0 +1,2 @@
+# Test tooling. CI installs this before running any test lane.
+packaging>=22

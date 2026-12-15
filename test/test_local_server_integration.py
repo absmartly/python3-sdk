@@ -1,16 +1,35 @@
+import gzip
 import json
 import threading
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
+import requests
+
 from sdk.absmartly import ABsmartly
 from sdk.context_config import ContextConfig
+from sdk.context_event_logger import ContextEventLogger, EventType
+from sdk.default_http_client import DefaultHTTPClient
+from sdk.default_http_client_config import DefaultHTTPClientConfig
+from sdk.json.publish_event import PublishEvent
+from test.accept_encoding import accepts
+from test import brotli_support
+from test.brotli_support import requires_brotli, without_brotli
 
 
 RECORDED = []
-# The GET /context body; a test may replace it.
 CONTEXT = {"experiments": []}
+ENCODINGS = ["identity"]
+INVALID_BR = None
+WRITE_BR = None
+
+
+def _negotiate(accept_encoding):
+    for coding in ENCODINGS:
+        if coding == "identity" or accepts(accept_encoding, coding):
+            return coding
+    return "identity"
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -18,15 +37,30 @@ class _Handler(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        headers = {k.lower(): v for k, v in self.headers.items()}
+        served = _negotiate(headers.get("accept-encoding"))
         RECORDED.append({
             "method": "GET",
             "path": self.path,
-            "headers": {k.lower(): v for k, v in self.headers.items()},
+            "headers": headers,
             "body": None,
+            "served": served,
         })
         payload = json.dumps(CONTEXT).encode("utf-8")
+        if INVALID_BR is not None and served == "br":
+            payload = INVALID_BR
+        elif served == "br":
+            try:
+                import brotlicffi as brotli
+            except ImportError:
+                import brotli
+            payload = brotli.compress(payload)
+        elif served == "gzip":
+            payload = gzip.compress(payload)
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
+        if served != "identity":
+            self.send_header("Content-Encoding", served)
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
@@ -35,17 +69,35 @@ class _Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         raw = self.rfile.read(length) if length else b""
         RECORDED.append({
-            "method": "PUT",
+            "method": self.command,
             "path": self.path,
             "headers": {k.lower(): v for k, v in self.headers.items()},
             "body": json.loads(raw.decode("utf-8")) if raw else None,
         })
-        payload = b"{}"
+        payload = WRITE_BR if WRITE_BR is not None else b"{}"
         self.send_response(200)
         self.send_header("Content-Type", "application/json")
+        if WRITE_BR is not None:
+            self.send_header("Content-Encoding", "br")
         self.send_header("Content-Length", str(len(payload)))
         self.end_headers()
         self.wfile.write(payload)
+
+
+    do_POST = do_PUT
+
+class RecordingLogger(ContextEventLogger):
+    def __init__(self):
+        self.events = []
+        self.error_logged = threading.Event()
+        self.ready_logged = threading.Event()
+
+    def handle_event(self, event_type, data):
+        self.events.append((event_type, data))
+        if event_type == EventType.ERROR:
+            self.error_logged.set()
+        elif event_type == EventType.READY:
+            self.ready_logged.set()
 
 
 class LocalServerIntegrationTest(unittest.TestCase):
@@ -70,6 +122,10 @@ class LocalServerIntegrationTest(unittest.TestCase):
         RECORDED.clear()
         CONTEXT.clear()
         CONTEXT["experiments"] = []
+        ENCODINGS[:] = ["identity"]
+        global INVALID_BR, WRITE_BR
+        INVALID_BR = None
+        WRITE_BR = None
 
     def test_real_get_and_put_context(self):
         sdk = ABsmartly.create(
@@ -109,6 +165,20 @@ class LocalServerIntegrationTest(unittest.TestCase):
         self.assertEqual(h.get("x-application-version"), "0")
         self.assertTrue(h.get("x-agent"))
         self.assertIn("application/json", h.get("content-type", ""))
+        self.assertEqual(get["headers"].get("accept-encoding"),
+                         h.get("accept-encoding"))
+        self.assertEqual(brotli_support.INSTALLED,
+                         accepts(h.get("accept-encoding"), "br"))
+
+        DefaultHTTPClient(DefaultHTTPClientConfig()).post(
+            self.base_url + "/context", {}, {}, bytearray(b'{"probe": "sdk-post"}'))
+        requests.post(self.base_url + "/context", data=b"{}", timeout=5)
+        post, baseline = [r for r in RECORDED if r["method"] == "POST"]
+        self.assertEqual(baseline["headers"].get("accept-encoding"),
+                         post["headers"].get("accept-encoding"))
+        self.assertEqual(brotli_support.INSTALLED,
+                         accepts(post["headers"].get("accept-encoding"), "br"))
+        self.assertEqual({"probe": "sdk-post"}, post["body"])
 
         body = put["body"]
         self.assertIn("hashed", body)
@@ -123,6 +193,65 @@ class LocalServerIntegrationTest(unittest.TestCase):
         self.assertEqual(body["goals"][0]["name"], "payment")
 
         context.close()
+
+    @requires_brotli
+    def test_http_put_and_post_decode_brotli_acknowledgements(self):
+        from urllib3.response import brotli
+
+        global WRITE_BR
+        payload = {"experiments": [self._experiment("ack", 1, [1, 0, 0])]}
+        WRITE_BR = brotli.compress(json.dumps(payload).encode("utf-8"))
+        sdk = ABsmartly.create(endpoint=self.base_url, api_key="test-api-key",
+                               application="website", environment="dev")
+        acknowledgement = sdk.client.publish(PublishEvent()).result(timeout=10)
+        self.assertEqual("ack", acknowledgement.experiments[0].name)
+        response = sdk.client.http_client.post(
+            self.base_url + "/context", {}, {}, bytearray(b"{}"))
+        response.raise_for_status()
+        self.assertEqual(payload, response.json())
+        self.assertEqual(["PUT", "POST"], [r["method"] for r in RECORDED])
+
+    @requires_brotli
+    def test_mislabeled_brotli_publish_without_logger_raises_and_requeues(self):
+        global WRITE_BR
+        context = self._create_context()
+        context.track("payment", {"value": 99})
+        WRITE_BR = b'{"experiments": []}'
+        with self.assertRaises(requests.exceptions.ContentDecodingError):
+            context.publish()
+        self.assertEqual(1, context.get_pending_count())
+        WRITE_BR = None
+        context.publish()
+        context.close()
+        writes = [r["body"]["goals"] for r in RECORDED if r["method"] == "PUT"]
+        self.assertEqual(2, len(writes))
+        self.assertEqual(writes[0], writes[1])
+
+    @requires_brotli
+    def test_mislabeled_brotli_publish_response_requeues_goal(self):
+        global WRITE_BR
+        logger = RecordingLogger()
+        context = self._create_context(logger)
+        self.assertTrue(logger.ready_logged.wait(timeout=10))
+        context.track("payment", {"value": 99})
+
+        WRITE_BR = b'{"experiments": []}'
+        with self.assertRaises(requests.exceptions.ContentDecodingError) as raised:
+            context.publish_async().result(timeout=10)
+        errors = [data for event, data in logger.events
+                  if event == EventType.ERROR]
+        self.assertEqual([raised.exception], errors)
+        self.assertEqual(1, sum(r["method"] == "PUT" for r in RECORDED))
+
+        WRITE_BR = None
+        context.publish_async().result(timeout=10)
+        context.close()
+        writes = [r["body"] for r in RECORDED if r["method"] == "PUT"]
+        self.assertEqual(2, len(writes))
+        goal, = writes[0]["goals"]
+        self.assertEqual("payment", goal["name"])
+        self.assertEqual({"value": 99}, goal["properties"])
+        self.assertEqual(writes[0]["goals"], writes[1]["goals"])
 
     def test_caller_nulls_reach_the_wire_and_null_fields_do_not(self):
         # A real PUT /context: nulls inside attribute values and goal
@@ -326,6 +455,152 @@ class LocalServerIntegrationTest(unittest.TestCase):
             [(e["id"], e["variant"], e["assigned"], e["audienceMismatch"])
              for e in body["exposures"]])
         context.close()
+
+    def _compressed_context_round(self, encodings, expected_served):
+        ENCODINGS[:] = encodings
+        CONTEXT["experiments"] = [
+            self._experiment("exp_compressed", 1, [0, 1, 0])]
+        context = self._create_context()
+        self.assertFalse(context.is_failed())
+        self._assert_assignment(context, 1, 1)
+
+        CONTEXT["experiments"] = [
+            self._experiment("exp_compressed", 2, [0, 0, 1])]
+        context.refresh_async().result(timeout=10)
+        self._assert_assignment(context, 2, 2)
+        context.close()
+
+        gets = [r for r in RECORDED if r["method"] == "GET"]
+        self.assertEqual(2, len(gets))
+        self.assertEqual([expected_served] * 2, [g["served"] for g in gets])
+        return [g["headers"].get("accept-encoding") for g in gets]
+
+    @staticmethod
+    def _experiment(name, iteration, split):
+        # A one-sided split decides the variant, so it tells which context
+        # body the SDK decoded; the new iteration makes refresh reassign.
+        # Variant C is neither the control fallback nor iteration 1's
+        # variant, and only it defines `refreshed`.
+        return {
+            "id": 1, "name": name, "iteration": iteration,
+            "unitType": "user_id", "seedHi": 0, "seedLo": 0, "split": split,
+            "trafficSeedHi": 0, "trafficSeedLo": 0, "trafficSplit": [0, 1],
+            "fullOnVariant": 0, "applications": [{"name": "website"}],
+            "variants": [{"name": "A", "config": None},
+                         {"name": "B", "config": None},
+                         {"name": "C", "config": '{"refreshed": true}'}],
+        }
+
+    def _assert_assignment(self, context, iteration, variant):
+        self.assertEqual(["exp_compressed"], context.get_experiments())
+        self.assertEqual(iteration, context.get_data().experiments[0].iteration)
+        self.assertEqual(variant, context.peek_treatment("exp_compressed"))
+        self.assertIs(variant == 2,
+                      context.peek_variable_value("refreshed", False))
+
+    @requires_brotli
+    def test_context_fetch_negotiates_and_decodes_brotli(self):
+        # The cross-SDK contextFetchBrotli probe.
+        for header in self._compressed_context_round(
+                ["br", "gzip", "identity"], "br"):
+            self.assertTrue(accepts(header, "br"), header)
+
+    def test_context_fetch_negotiates_and_decodes_gzip(self):
+        self._compressed_context_round(["gzip", "identity"], "gzip")
+
+    def _create_context(self, event_logger=None):
+        sdk = ABsmartly.create(
+            endpoint=self.base_url,
+            api_key="test-api-key",
+            application="website",
+            environment="dev",
+            event_logger=event_logger,
+        )
+        context_config = ContextConfig()
+        context_config.units = {"user_id": "123456789"}
+        context = sdk.create_context(context_config)
+        # Bounded, so a fetch that never settles fails the test instead of
+        # hanging the run.
+        context.wait_until_ready_async().result(timeout=10)
+        return context
+
+    @requires_brotli
+    def test_context_fetch_of_a_corrupt_br_body_fails_the_context(self):
+        for body in (b'not brotli', b'{"experiments": []}'):
+            with self.subTest(body=body):
+                self._check_bad_br_create(body)
+
+    def _check_bad_br_create(self, body):
+        RECORDED.clear()
+        global INVALID_BR
+        INVALID_BR = body
+        ENCODINGS[:] = ["br", "gzip", "identity"]
+        logger = RecordingLogger()
+        context = self._create_context(logger)
+        self.assertTrue(context.is_ready())
+        self.assertTrue(context.is_failed())
+        self.assertIsInstance(context.ready_error,
+                              requests.exceptions.ContentDecodingError)
+        self.assertTrue(logger.error_logged.wait(timeout=10))
+        self.assertEqual([(EventType.ERROR, context.ready_error)], logger.events)
+        CONTEXT["experiments"] = [
+            self._experiment("exp_compressed", 1, [0, 1, 0])]
+        INVALID_BR = None
+        context.refresh_async().result(timeout=10)
+        self.assertFalse(context.is_failed())
+        self.assertIsNone(context.ready_error)
+        self._assert_assignment(context, 1, 1)
+        self.assertEqual([EventType.ERROR, EventType.REFRESH],
+                         [event for event, _ in logger.events])
+        self.assertEqual(["br", "br"], [r["served"] for r in RECORDED
+                                        if r["method"] == "GET"])
+        context.close()
+
+    @requires_brotli
+    def test_refresh_of_a_corrupt_br_body_raises_and_keeps_the_data(self):
+        for body in (b'not brotli', b'{"experiments": []}'):
+            with self.subTest(body=body):
+                self._check_bad_br_refresh(body)
+
+    def _check_bad_br_refresh(self, body):
+        RECORDED.clear()
+        global INVALID_BR
+        INVALID_BR = None
+        ENCODINGS[:] = ["br", "gzip", "identity"]
+        CONTEXT["experiments"] = [
+            self._experiment("exp_compressed", 1, [0, 1, 0])]
+        logger = RecordingLogger()
+        context = self._create_context(logger)
+        self.assertTrue(logger.ready_logged.wait(timeout=10))
+        self._assert_assignment(context, 1, 1)
+
+        INVALID_BR = body
+        CONTEXT["experiments"] = [
+            self._experiment("exp_compressed", 2, [0, 0, 1])]
+        with self.assertRaises(requests.exceptions.ContentDecodingError) as raised:
+            context.refresh_async().result(timeout=10)
+        self.assertEqual([EventType.READY, EventType.ERROR],
+                         [event for event, _ in logger.events])
+        self.assertIs(raised.exception, logger.events[-1][1])
+        self.assertFalse(context.is_failed())
+        self._assert_assignment(context, 1, 1)
+        INVALID_BR = None
+        context.refresh_async().result(timeout=10)
+        self.assertEqual([EventType.READY, EventType.ERROR, EventType.REFRESH],
+                         [event for event, _ in logger.events])
+        self.assertEqual(['br', 'br', 'br'], [r['served'] for r in RECORDED
+                                               if r['method'] == 'GET'])
+        self._assert_assignment(context, 2, 2)
+        context.close()
+
+    @without_brotli
+    def test_plain_install_falls_back_to_gzip(self):
+        for header in self._compressed_context_round(
+                ["br", "gzip", "identity"], "gzip"):
+            self.assertFalse(accepts(header, "br"), header)
+
+    def test_context_fetch_without_content_encoding(self):
+        self._compressed_context_round(["identity"], "identity")
 
 
 if __name__ == "__main__":

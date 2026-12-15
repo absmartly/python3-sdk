@@ -24,6 +24,25 @@ urllib3~=1.26.12
 jsons~=1.6.3
 ```
 
+#### Optional: Brotli context responses
+
+To let the context fetch advertise and decode `br` responses, install the
+`brotli` extra (available from 0.5.1; this command resolves once 0.5.1 is
+published on PyPI):
+
+```bash
+pip install --upgrade "absmartly[brotli]>=0.5.1"
+```
+
+The extra installs a patched codec: `brotli >= 1.2.1` on CPython and Intel
+macOS PyPy, `brotlicffi >= 1.2.1.0` elsewhere. `requests`/`urllib3` then add
+`br` to `Accept-Encoding` through their normal decoder selection. Without an
+importable codec, the SDK negotiates gzip as before.
+
+If you installed `brotlicffi` yourself, upgrade it to `brotlicffi >= 1.2.1.0`:
+urllib3 can prefer it over `brotli`, so installing patched `brotli` alone does
+not ensure urllib3 uses it.
+
 ## Getting Started
 
 Please follow the [installation](#installation) instructions before trying the following code.

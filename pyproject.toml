@@ -26,6 +26,18 @@ requires-python = ">=3.9"
 
 
 [project.optional-dependencies]
+# Opt-in Brotli codec: with it importable, requests/urllib3 add br to the
+# context GET's Accept-Encoding and decode br responses. 1.2.1
+# (brotlicffi 1.2.1.0) fixes CVE-2026-111497, an out-of-bounds write when
+# decoding a crafted stream; 1.2.0 added the bounded decompression urllib3
+# 2.6+ uses against decompression bombs. brotli is the C extension for
+# CPython; brotlicffi serves PyPy and other implementations, as in urllib3's
+# own `brotli` extra, except PyPy on Intel macOS, where only brotli publishes
+# a PyPy wheel.
+brotli = [
+    'brotli >= 1.2.1; platform_python_implementation == "CPython" or (platform_python_implementation == "PyPy" and sys_platform == "darwin" and platform_machine == "x86_64")',
+    'brotlicffi >= 1.2.1.0; platform_python_implementation != "CPython" and (platform_python_implementation != "PyPy" or sys_platform != "darwin" or platform_machine != "x86_64")'
+]
 dev = ["black", "bumpver", "isort", "pip-tools", "pytest"]
 
 [tool.setuptools.dynamic]

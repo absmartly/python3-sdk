@@ -1,0 +1,10 @@
+# Pins for the opt-in `absmartly[brotli]` extra, on top of requirements.txt:
+#
+#    pip install -r requirements.txt -r requirements-brotli.txt
+#
+# Keep the markers in step with the `brotli` extra in pyproject.toml. The
+# brotlicffi line pins the codec only; its transitive dependencies are
+# resolved by the installer.
+#
+brotli==1.2.1 ; platform_python_implementation == "CPython" or (platform_python_implementation == "PyPy" and sys_platform == "darwin" and platform_machine == "x86_64")
+brotlicffi==1.2.1.0 ; platform_python_implementation != "CPython" and (platform_python_implementation != "PyPy" or sys_platform != "darwin" or platform_machine != "x86_64")

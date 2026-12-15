@@ -9,6 +9,9 @@ import requests
 
 from sdk.absmartly import ABsmartly
 from sdk.context_config import ContextConfig
+from sdk.context_event_logger import ContextEventLogger, EventType
+from sdk.default_http_client import DefaultHTTPClient
+from sdk.default_http_client_config import DefaultHTTPClientConfig
 from test.accept_encoding import accepts
 
 
@@ -74,6 +77,8 @@ class _Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
+
+    do_POST = do_PUT
 
 class LocalServerIntegrationTest(unittest.TestCase):
     """Hermetic integration test: a real local HTTP server on an ephemeral port,
@@ -142,6 +147,14 @@ class LocalServerIntegrationTest(unittest.TestCase):
         self.assertEqual(get["headers"].get("accept-encoding"),
                          h.get("accept-encoding"))
         self.assertTrue(accepts(h.get("accept-encoding"), "br"))
+
+        DefaultHTTPClient(DefaultHTTPClientConfig()).post(
+            self.base_url + "/context", {}, {}, bytearray(b"{}"))
+        requests.post(self.base_url + "/context", data=b"{}", timeout=5)
+        post, baseline = [r for r in RECORDED if r["method"] == "POST"]
+        self.assertEqual(baseline["headers"].get("accept-encoding"),
+                         post["headers"].get("accept-encoding"))
+        self.assertTrue(accepts(post["headers"].get("accept-encoding"), "br"))
 
         body = put["body"]
         self.assertIn("hashed", body)
@@ -404,12 +417,13 @@ class LocalServerIntegrationTest(unittest.TestCase):
     def test_context_fetch_negotiates_and_decodes_gzip(self):
         self._compressed_context_round(["gzip", "identity"], "gzip")
 
-    def _create_context(self):
+    def _create_context(self, event_logger=None):
         sdk = ABsmartly.create(
             endpoint=self.base_url,
             api_key="test-api-key",
             application="website",
             environment="dev",
+            event_logger=event_logger,
         )
         context_config = ContextConfig()
         context_config.units = {"user_id": "123456789"}
@@ -450,20 +464,32 @@ class LocalServerIntegrationTest(unittest.TestCase):
         ENCODINGS[:] = ["br", "gzip", "identity"]
         CONTEXT["experiments"] = [
             self._experiment("exp_compressed", 1, [0, 1])]
-        context = self._create_context()
+        class RecordingLogger(ContextEventLogger):
+            def __init__(self):
+                self.events = []
+
+            def handle_event(self, event_type, data):
+                self.events.append((event_type, data))
+
+        logger = RecordingLogger()
+        context = self._create_context(logger)
         self.assertEqual(1, context.peek_treatment("exp_compressed"))
 
         INVALID_BR = body
         CONTEXT["experiments"] = [
             self._experiment("exp_compressed", 2, [1, 0])]
-        with self.assertRaises(requests.exceptions.ContentDecodingError):
+        with self.assertRaises(requests.exceptions.ContentDecodingError) as raised:
             context.refresh_async().result(timeout=10)
+        self.assertEqual([EventType.READY, EventType.ERROR],
+                         [event for event, _ in logger.events])
+        self.assertIs(raised.exception, logger.events[-1][1])
         self.assertFalse(context.is_failed())
         self.assertEqual(["exp_compressed"], context.get_experiments())
         self.assertEqual(1, context.get_data().experiments[0].iteration)
         self.assertEqual(1, context.peek_treatment("exp_compressed"))
         INVALID_BR = None
         context.refresh_async().result(timeout=10)
+        self.assertEqual(EventType.REFRESH, logger.events[-1][0])
         self.assertEqual(['br', 'br', 'br'], [r['served'] for r in RECORDED
                                                if r['method'] == 'GET'])
         self.assertEqual(2, context.get_data().experiments[0].iteration)

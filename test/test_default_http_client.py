@@ -148,13 +148,10 @@ def _experiment_payload(iteration, split):
 
 
 class _EncodingHandler(BaseHTTPRequestHandler):
-    """Loopback collector. GETs of /v1/context serve `force` coding; every
-    other path is a probe whose responses come from `routes`, keyed by
-    path, and whose requests are recorded under that path."""
+    """Loopback collector: /v1/context serves `force`; probe paths serve
+    `routes` and record into `requests`."""
     accept_encoding = []
     force = None
-    # path -> list of (content_encoding or None, body) served in order; the
-    # last entry repeats.
     routes = {}
     requests = {}
 
@@ -286,7 +283,6 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
             return 'br', compress(json.dumps(payload).encode('utf-8'))
 
         def negotiated(payload):
-            # br only when the request offers it, else identity.
             def respond(handler):
                 if accepts(handler.headers.get('Accept-Encoding'), 'br'):
                     return br(payload)
@@ -454,30 +450,20 @@ if expected:
 print(selected.__name__, *sorted(codecs & sys.modules.keys()))
 """
         command = [sys.executable, '-c', probe]
+        seen = _EncodingHandler.requests
         baseline_selection = subprocess.check_output(
             command + ['requests', url, json.dumps(refreshed)], text=True,
             timeout=15).split()
-        for mode in modes[1:]:
-            with self.subTest(import_order=mode):
-                run = subprocess.run(
-                    command + [mode, url, json.dumps(refreshed)]
-                    + baseline_selection,
-                    capture_output=True, text=True, timeout=15)
-                self.assertEqual(0, run.returncode, run.stderr)
-        seen = _EncodingHandler.requests
         baseline = seen['/requests/context'][0][1]
         self.assertTrue(accepts(baseline, 'br'), baseline)
-        for mode in modes[1:]:
-            self.assertEqual([baseline] * 2, [encoding for _, encoding, _
-                                              in seen[f'/{mode}/context']])
-        if not url.startswith('https:'):
-            return
-        overrides = [('PUT', 'identity'), ('POST', 'identity')]
-        for mode in modes:
+
+        def check_writes(mode):
+            if not url.startswith('https:'):
+                return
             writes = seen[f'/{mode}/write/context']
             sdk = mode != 'requests'
-            negotiated = [('PUT', baseline), ('POST', baseline)]
-            self.assertEqual(negotiated + overrides,
+            self.assertEqual([('PUT', baseline), ('POST', baseline),
+                              ('PUT', 'identity'), ('POST', 'identity')],
                              [(method, encoding)
                               for method, encoding, _ in writes])
             publish, *probes = writes if sdk else (None, *writes[1:])
@@ -490,6 +476,19 @@ print(selected.__name__, *sorted(codecs & sys.modules.keys()))
                 goal, = json.loads(publish[2])['goals']
                 self.assertEqual('tls-wire-probe', goal['name'])
                 self.assertEqual({'value': 42}, goal['properties'])
+
+        check_writes('requests')
+        for mode in modes[1:]:
+            with self.subTest(import_order=mode):
+                run = subprocess.run(
+                    command + [mode, url, json.dumps(refreshed)]
+                    + baseline_selection,
+                    capture_output=True, text=True, timeout=15)
+                self.assertEqual(0, run.returncode, run.stderr)
+                self.assertEqual([baseline] * 2,
+                                 [encoding for _, encoding, _
+                                  in seen[f'/{mode}/context']])
+                check_writes(mode)
 
     @requires_brotli
     def test_get_advertises_gzip_and_br(self):

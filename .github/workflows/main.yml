@@ -59,11 +59,9 @@ jobs:
           tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP"
           source_dir=("$RUNNER_TEMP"/absmartly-*/)
           for root in "$PWD/" "${source_dir[0]}"; do
-            # The plain lock resolves without a codec, as in 0.5.0.
             wheels=$(mktemp -d)
             python -m pip download --only-binary=:all: -r "${root}requirements.txt" -d "$wheels"
             test -z "$(find "$wheels" -iname 'brotli*')"
-            # The extra's lock resolves a patched CPython codec wheel.
             wheels=$(mktemp -d)
             python -m pip download --only-binary=:all: \
               -r "${root}requirements.txt" -r "${root}requirements-brotli.txt" -d "$wheels"

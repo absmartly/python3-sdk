@@ -9,8 +9,6 @@ with only the SDK installed; CI sets SDK_TEST_BROTLI, which makes a missing
 import importlib
 import importlib.metadata
 import os
-import platform
-import sys
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -45,13 +43,13 @@ _CODEC_REQUIREMENTS = {
 }
 
 
-def _required_codec():
-    implementation = platform.python_implementation()
-    if implementation == 'CPython' or (
-            implementation == 'PyPy' and sys.platform == 'darwin'
-            and platform.machine() == 'x86_64'):
-        return 'brotli'
-    return 'brotlicffi'
+def _required_codec(environment=None):
+    """The codec whose `_CODEC_REQUIREMENTS` marker matches `environment`
+    (this interpreter by default)."""
+    selected = [name for name, (_, marker) in _CODEC_REQUIREMENTS.items()
+                if Marker(marker).evaluate(environment)]
+    assert len(selected) == 1, selected
+    return selected[0]
 
 
 # The codec the extra selects here; urllib3 also decodes with the other
@@ -77,6 +75,21 @@ class DeclaredDependenciesTest(unittest.TestCase):
         floor, _ = _CODEC_REQUIREMENTS[name]
         self.assertGreaterEqual(Version(version), Version(floor))
 
+    def test_codec_selected_for_each_target(self):
+        for implementation, sys_platform, machine, codec in (
+                ('CPython', 'linux', 'x86_64', 'brotli'),
+                ('CPython', 'darwin', 'arm64', 'brotli'),
+                ('PyPy', 'darwin', 'x86_64', 'brotli'),
+                ('PyPy', 'darwin', 'arm64', 'brotlicffi'),
+                ('PyPy', 'linux', 'x86_64', 'brotlicffi'),
+                ('GraalVM', 'linux', 'x86_64', 'brotlicffi')):
+            with self.subTest(implementation=implementation,
+                              sys_platform=sys_platform, machine=machine):
+                self.assertEqual(codec, _required_codec({
+                    'platform_python_implementation': implementation,
+                    'sys_platform': sys_platform,
+                    'platform_machine': machine}))
+
     def _installed_requirements(self):
         # Read from the installed distribution, not an egg-info left in the
         # source tree.
@@ -88,7 +101,6 @@ class DeclaredDependenciesTest(unittest.TestCase):
         return [Requirement(r) for r in dists[0].requires or []]
 
     def test_plain_install_has_the_released_dependencies(self):
-        # `pip install absmartly` keeps 0.5.0's dependencies: no codec.
         plain = [r for r in self._installed_requirements()
                  if r.marker is None or 'extra ==' not in str(r.marker)]
         self.assertEqual(['jsons>=1.6.3', 'requests>=2.28.1',
@@ -182,6 +194,18 @@ class RequirementsLockTest(unittest.TestCase):
         self.assertEqual('brotlicffi==1.2.1.0', out.getvalue().strip())
         with self.assertRaises(SystemExit):
             requirements_lock.main(target + ['--expect', 'brotli'])
+
+    def test_select_follows_the_machine(self):
+        lock = os.path.join(_ROOT, 'requirements-brotli.txt')
+        for machine, codec in (('x86_64', 'brotli==1.2.1'),
+                               ('arm64', 'brotlicffi==1.2.1.0')):
+            with self.subTest(machine=machine):
+                with redirect_stdout(StringIO()) as out:
+                    requirements_lock.main([
+                        'select', lock, '--implementation', 'PyPy',
+                        '--sys-platform', 'darwin', '--machine', machine,
+                        '--python-version', '3.11'])
+                self.assertEqual(codec, out.getvalue().strip())
 
     def test_no_matching_codec_is_rejected(self):
         path = _lock(self, 'brotli==1.2.1 ; python_version < "3"\n')

@@ -595,7 +595,6 @@ class LocalServerIntegrationTest(unittest.TestCase):
 
     @without_brotli
     def test_plain_install_falls_back_to_gzip(self):
-        # Without the extra, a server preferring br serves gzip, as in 0.5.0.
         for header in self._compressed_context_round(
                 ["br", "gzip", "identity"], "gzip"):
             self.assertFalse(accepts(header, "br"), header)

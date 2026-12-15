@@ -24,6 +24,18 @@ jobs:
           source venv_python3-sdk/bin/activate
           SDK_TEST_DEFAULT_BROTLI_HTTPS=1 python -m unittest
 
+      - name: Test installed wheel outside the checkout
+        run: |
+          smoke=$(mktemp -d)
+          python -m venv "$smoke/venv"
+          py="$smoke/venv/bin/python"
+          "$py" -m pip install dist/*.whl
+          mkdir "$smoke/test"
+          cp test/__init__.py test/accept_encoding.py test/test_local_server_integration.py "$smoke/test/"
+          cd "$smoke"
+          "$py" -I -c 'from sdk import ABsmartly, ContextConfig'
+          "$py" -m unittest -q test.test_local_server_integration
+
       - name: Test packaged source distribution
         run: |
           source venv_python3-sdk/bin/activate

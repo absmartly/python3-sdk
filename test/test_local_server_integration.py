@@ -65,7 +65,7 @@ class _Handler(BaseHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", 0))
         raw = self.rfile.read(length) if length else b""
         RECORDED.append({
-            "method": "PUT",
+            "method": self.command,
             "path": self.path,
             "headers": {k.lower(): v for k, v in self.headers.items()},
             "body": json.loads(raw.decode("utf-8")) if raw else None,

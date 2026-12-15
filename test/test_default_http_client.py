@@ -176,8 +176,22 @@ class _EncodingHandler(BaseHTTPRequestHandler):
     force = None
     br_bodies = ()
     other_requests = []
+    bad_fetches = {}
 
     def do_GET(self):
+        path = self.path.split('?', 1)[0]
+        if path in ('/invalid-br/context', '/failed-br-refresh/context'):
+            count = self.bad_fetches.get(path, 0)
+            self.bad_fetches[path] = count + 1
+            body = _CONTEXT.encode('utf-8')
+            if path == '/failed-br-refresh/context' and count % 2 == 0:
+                body = self.br_bodies[0]
+            self.send_response(200)
+            self.send_header('Content-Encoding', 'br')
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         if self.path == '/encoding-override':
             self._record_other_request()
             return
@@ -230,6 +244,7 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
         _EncodingHandler.force = None
         _EncodingHandler.br_bodies = ()
         _EncodingHandler.other_requests = []
+        _EncodingHandler.bad_fetches = {}
         self.server = HTTPServer(('127.0.0.1', 0), _EncodingHandler)
         threading.Thread(target=self.server.serve_forever,
                          daemon=True).start()
@@ -423,6 +438,33 @@ with patch.object(selected, 'Decompressor',
                 response.raise_for_status()
                 assert response.json() == {}
                 assert 'Content-Encoding' not in response.headers
+
+            def context_at(path):
+                client = ABsmartly.create(endpoint=url + path, api_key='test',
+                                         application='website', environment='dev')
+                result = client.create_context(config)
+                result.wait_until_ready_async().result(timeout=5)
+                return result
+
+            failed = context_at('/invalid-br')
+            assert failed.is_failed()
+            assert isinstance(failed.ready_error,
+                              requests.exceptions.ContentDecodingError)
+            failed.close()
+
+            retained = context_at('/failed-br-refresh')
+            before = retained.get_data()
+            assert before.experiments[0].iteration == 1
+            try:
+                retained.refresh_async().result(timeout=5)
+            except requests.exceptions.ContentDecodingError:
+                pass
+            else:
+                raise AssertionError('Mislabeled HTTPS refresh succeeded')
+            assert not retained.is_failed()
+            assert retained.get_data() is before
+            assert retained.peek_treatment('compressed') == 1
+            retained.close()
         context.close()
     else:
         response = requests.get(url + '/context', timeout=5)

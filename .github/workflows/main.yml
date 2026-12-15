@@ -81,6 +81,17 @@ jobs:
           python -m venv "$RUNNER_TEMP/locked-default-codec"
           py="$RUNNER_TEMP/locked-default-codec/bin/python"
           "$py" -m pip install . -r requirements.txt
+          "$py" - <<'PY'
+          from importlib.metadata import version
+          from pathlib import Path
+          import re
+
+          lock = Path('requirements.txt').read_text()
+          for name in ('requests', 'urllib3', 'brotli'):
+              expected, = re.findall(rf'^{name}==([0-9.]+)', lock, re.M)
+              installed = version(name)
+              assert installed == expected, (name, installed, expected)
+          PY
           "$py" -c 'from importlib.util import find_spec; assert find_spec("brotlicffi") is None'
           SDK_TEST_DEFAULT_BROTLI_HTTPS=1 "$py" -m unittest -q \
             test.test_local_server_integration \

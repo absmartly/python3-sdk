@@ -148,8 +148,6 @@ def _experiment_payload(iteration, split):
 
 
 class _EncodingHandler(BaseHTTPRequestHandler):
-    """Loopback collector: /v1/context serves `force`; probe paths serve
-    `routes` and record into `requests`."""
     accept_encoding = []
     force = None
     routes = {}

@@ -27,7 +27,8 @@ jsons~=1.6.3
 #### Optional: Brotli context responses
 
 To let the context fetch advertise and decode `br` responses, install the
-`brotli` extra:
+`brotli` extra (available from 0.5.1; this command resolves once 0.5.1 is
+published on PyPI):
 
 ```bash
 pip install --upgrade "absmartly[brotli]>=0.5.1"

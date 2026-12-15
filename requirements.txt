@@ -4,15 +4,6 @@
 #
 #    pip-compile pyproject.toml
 #
-# The brotli/brotlicffi lines were added by hand with their interpreter
-# markers (pip-compile on CPython would drop the brotlicffi line); keep them
-# in step with pyproject.toml when regenerating. The brotlicffi line pins
-# the codec only; its transitive dependencies are resolved by the installer.
-#
-brotli==1.2.1 ; platform_python_implementation == "CPython" or (platform_python_implementation == "PyPy" and sys_platform == "darwin" and platform_machine == "x86_64")
-    # via ABSmartly (pyproject.toml)
-brotlicffi==1.2.1.0 ; platform_python_implementation != "CPython" and (platform_python_implementation != "PyPy" or sys_platform != "darwin" or platform_machine != "x86_64")
-    # via ABSmartly (pyproject.toml)
 certifi==2022.12.7
     # via requests
 charset-normalizer==2.1.1

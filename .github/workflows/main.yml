@@ -19,31 +19,54 @@ jobs:
           pip install build -r requirements-test.txt
           python -m build
 
-      - name: Run Tests
+      - name: Run Tests (plain install, no codec)
         run: |
           source venv_python3-sdk/bin/activate
-          SDK_TEST_DEFAULT_BROTLI_HTTPS=1 python -m unittest
+          SDK_TEST_BROTLI=0 python -m unittest
+
+      - name: Run Tests (brotli extra)
+        run: |
+          python -m venv "$RUNNER_TEMP/extra"
+          py="$RUNNER_TEMP/extra/bin/python"
+          "$py" -m pip install '.[brotli]' -r requirements-test.txt
+          SDK_TEST_BROTLI=1 SDK_TEST_DEFAULT_BROTLI_HTTPS=1 "$py" -m unittest
 
       - name: Test installed wheel outside the checkout
         run: |
           smoke=$(mktemp -d)
-          python -m venv "$smoke/venv"
-          py="$smoke/venv/bin/python"
-          "$py" -m pip install dist/*.whl
+          wheel=$(ls "$PWD"/dist/*.whl)
           mkdir "$smoke/test"
-          cp test/__init__.py test/accept_encoding.py test/test_local_server_integration.py "$smoke/test/"
-          cd "$smoke"
-          "$py" -I -c 'from sdk import ABsmartly, ContextConfig'
-          "$py" -m unittest -q test.test_local_server_integration
+          cp test/__init__.py test/accept_encoding.py test/brotli_support.py \
+            test/test_local_server_integration.py "$smoke/test/"
+          for install in plain extra; do
+            python -m venv "$smoke/$install"
+            py="$smoke/$install/bin/python"
+            if [ "$install" = extra ]; then
+              "$py" -m pip install "$wheel[brotli]"
+              expect=1
+            else
+              "$py" -m pip install "$wheel"
+              expect=0
+            fi
+            (cd "$smoke" &&
+              "$py" -I -c 'from sdk import ABsmartly, ContextConfig' &&
+              SDK_TEST_BROTLI=$expect "$py" -m unittest -q test.test_local_server_integration)
+          done
 
       - name: Test packaged source distribution
         run: |
           source venv_python3-sdk/bin/activate
           tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP"
           source_dir=("$RUNNER_TEMP"/absmartly-*/)
-          for lock in "$PWD/requirements.txt" "${source_dir[0]}requirements.txt"; do
+          for root in "$PWD/" "${source_dir[0]}"; do
+            # The plain lock resolves without a codec, as in 0.5.0.
             wheels=$(mktemp -d)
-            python -m pip download --only-binary=:all: -r "$lock" -d "$wheels"
+            python -m pip download --only-binary=:all: -r "${root}requirements.txt" -d "$wheels"
+            test -z "$(find "$wheels" -iname 'brotli*')"
+            # The extra's lock resolves a patched CPython codec wheel.
+            wheels=$(mktemp -d)
+            python -m pip download --only-binary=:all: \
+              -r "${root}requirements.txt" -r "${root}requirements-brotli.txt" -d "$wheels"
             test "$(find "$wheels" -name 'brotli-1.2.1-*.whl' | wc -l)" -eq 1
             test -z "$(find "$wheels" -iname 'brotlicffi-*' -o -iname 'brotli-*.tar.gz')"
             # pip's target-wheel flags do not change PEP 508 marker evaluation.
@@ -54,7 +77,7 @@ jobs:
               else
                 sys_platform=linux expect=brotlicffi
               fi
-              codec=$(python -m test.requirements_lock select "$lock" \
+              codec=$(python -m test.requirements_lock select "${root}requirements-brotli.txt" \
                 --implementation PyPy --sys-platform "$sys_platform" \
                 --machine x86_64 --python-version 3.11 --expect "$expect")
               # Check the codec artifact itself; PyPy can provide CFFI natively.
@@ -67,20 +90,21 @@ jobs:
           done
           cd "${source_dir[0]}"
           python -m unittest -q \
-            test.test_default_http_client.DefaultHTTPClientContentEncodingTest.test_requirements_lock_pins_patched_codecs \
+            test.test_default_http_client.DefaultHTTPClientContentEncodingTest.test_requirements_lock_has_no_codec \
+            test.test_default_http_client.DefaultHTTPClientContentEncodingTest.test_brotli_lock_pins_patched_codecs \
             test.test_local_server_integration
 
       - name: Check decoder selection with both codecs over HTTP and HTTPS
         run: |
           python -m venv "$RUNNER_TEMP/dual-codec"
-          "$RUNNER_TEMP/dual-codec/bin/python" -m pip install . 'brotlicffi>=1.2.1.0'
-          "$RUNNER_TEMP/dual-codec/bin/python" -m pip install -r requirements-test.txt
-          SDK_TEST_BOTH_BROTLI_CODECS=1 "$RUNNER_TEMP/dual-codec/bin/python" -m unittest -q \
+          py="$RUNNER_TEMP/dual-codec/bin/python"
+          "$py" -m pip install '.[brotli]' 'brotlicffi>=1.2.1.0' -r requirements-test.txt
+          SDK_TEST_BROTLI=1 SDK_TEST_BOTH_BROTLI_CODECS=1 "$py" -m unittest -q \
             test.test_default_http_client.DefaultHTTPClientContentEncodingTest.test_sdk_preserves_decoder_and_negotiation_with_both_codecs \
             test.test_default_http_client.DefaultHTTPClientContentEncodingTest.test_sdk_preserves_decoder_and_negotiation_over_https
 
-          "$RUNNER_TEMP/dual-codec/bin/python" -m pip install 'requests==2.28.1' 'urllib3==1.26.12'
-          SDK_TEST_BOTH_BROTLI_CODECS=1 "$RUNNER_TEMP/dual-codec/bin/python" -m unittest -q \
+          "$py" -m pip install 'requests==2.28.1' 'urllib3==1.26.12'
+          SDK_TEST_BROTLI=1 SDK_TEST_BOTH_BROTLI_CODECS=1 "$py" -m unittest -q \
             test.test_default_http_client.DefaultHTTPClientContentEncodingTest.test_sdk_preserves_decoder_and_negotiation_with_both_codecs \
             test.test_default_http_client.DefaultHTTPClientContentEncodingTest.test_sdk_preserves_decoder_and_negotiation_over_https \
             test.test_local_server_integration.LocalServerIntegrationTest.test_real_get_and_put_context
@@ -90,9 +114,8 @@ jobs:
           # Compatibility check with a benign loopback fixture only; not a runtime pin.
           python -m venv "$RUNNER_TEMP/independent-codec"
           py="$RUNNER_TEMP/independent-codec/bin/python"
-          "$py" -m pip install . 'brotlicffi==1.2.0.0'
-          "$py" -m pip install -r requirements-test.txt
-          SDK_TEST_BOTH_BROTLI_CODECS=1 "$py" -m unittest -q \
+          "$py" -m pip install '.[brotli]' 'brotlicffi==1.2.0.0' -r requirements-test.txt
+          SDK_TEST_BROTLI=1 SDK_TEST_BOTH_BROTLI_CODECS=1 "$py" -m unittest -q \
             test.test_default_http_client.DefaultHTTPClientContentEncodingTest.test_sdk_preserves_decoder_and_negotiation_with_both_codecs \
             test.test_default_http_client.DefaultHTTPClientContentEncodingTest.test_sdk_preserves_decoder_and_negotiation_over_https
 
@@ -101,22 +124,20 @@ jobs:
           # Reproduce the alternate codec environment without requiring a PyPy runner.
           python -m venv "$RUNNER_TEMP/cffi-only"
           py="$RUNNER_TEMP/cffi-only/bin/python"
-          "$py" -m pip install --no-deps .
-          "$py" -m pip install 'requests>=2.28.1' 'urllib3>=1.26.12' 'jsons>=1.6.3' 'brotlicffi>=1.2.1.0'
-          "$py" -m pip install -r requirements-test.txt
+          "$py" -m pip install . 'brotlicffi>=1.2.1.0' -r requirements-test.txt
           "$py" -c 'from importlib.util import find_spec; assert find_spec("brotli") is None'
-          SDK_TEST_DEFAULT_BROTLI_HTTPS=1 "$py" -m unittest -q \
+          SDK_TEST_BROTLI=1 SDK_TEST_DEFAULT_BROTLI_HTTPS=1 "$py" -m unittest -q \
             test.test_local_server_integration \
             test.test_default_http_client.DefaultHTTPClientContentEncodingTest.test_sdk_preserves_decoder_and_negotiation_over_https
 
-      - name: Test context fetch with the locked default codec
+      - name: Test context fetch with the locked brotli extra
         run: |
-          python -m venv "$RUNNER_TEMP/locked-default-codec"
-          py="$RUNNER_TEMP/locked-default-codec/bin/python"
-          "$py" -m pip install . -r requirements.txt
-          "$py" -m pip install -r requirements-test.txt
-          "$py" -m test.requirements_lock check-installed requirements.txt requests urllib3 brotli
+          python -m venv "$RUNNER_TEMP/locked-brotli"
+          py="$RUNNER_TEMP/locked-brotli/bin/python"
+          "$py" -m pip install '.[brotli]' -r requirements.txt -r requirements-brotli.txt -r requirements-test.txt
+          "$py" -m test.requirements_lock check-installed requirements.txt requests urllib3
+          "$py" -m test.requirements_lock check-installed requirements-brotli.txt brotli
           "$py" -c 'from importlib.util import find_spec; assert find_spec("brotlicffi") is None'
-          SDK_TEST_DEFAULT_BROTLI_HTTPS=1 "$py" -m unittest -q \
+          SDK_TEST_BROTLI=1 SDK_TEST_DEFAULT_BROTLI_HTTPS=1 "$py" -m unittest -q \
             test.test_local_server_integration \
             test.test_default_http_client.DefaultHTTPClientContentEncodingTest.test_sdk_preserves_decoder_and_negotiation_over_https

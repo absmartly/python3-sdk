@@ -14,6 +14,8 @@ from sdk.default_http_client import DefaultHTTPClient
 from sdk.default_http_client_config import DefaultHTTPClientConfig
 from sdk.json.publish_event import PublishEvent
 from test.accept_encoding import accepts
+from test import brotli_support
+from test.brotli_support import requires_brotli, without_brotli
 
 
 RECORDED = []
@@ -165,7 +167,8 @@ class LocalServerIntegrationTest(unittest.TestCase):
         self.assertIn("application/json", h.get("content-type", ""))
         self.assertEqual(get["headers"].get("accept-encoding"),
                          h.get("accept-encoding"))
-        self.assertTrue(accepts(h.get("accept-encoding"), "br"))
+        self.assertEqual(brotli_support.INSTALLED,
+                         accepts(h.get("accept-encoding"), "br"))
 
         DefaultHTTPClient(DefaultHTTPClientConfig()).post(
             self.base_url + "/context", {}, {}, bytearray(b'{"probe": "sdk-post"}'))
@@ -173,7 +176,8 @@ class LocalServerIntegrationTest(unittest.TestCase):
         post, baseline = [r for r in RECORDED if r["method"] == "POST"]
         self.assertEqual(baseline["headers"].get("accept-encoding"),
                          post["headers"].get("accept-encoding"))
-        self.assertTrue(accepts(post["headers"].get("accept-encoding"), "br"))
+        self.assertEqual(brotli_support.INSTALLED,
+                         accepts(post["headers"].get("accept-encoding"), "br"))
         self.assertEqual({"probe": "sdk-post"}, post["body"])
 
         body = put["body"]
@@ -190,6 +194,7 @@ class LocalServerIntegrationTest(unittest.TestCase):
 
         context.close()
 
+    @requires_brotli
     def test_http_put_and_post_decode_brotli_acknowledgements(self):
         from urllib3.response import brotli
 
@@ -206,6 +211,7 @@ class LocalServerIntegrationTest(unittest.TestCase):
         self.assertEqual(payload, response.json())
         self.assertEqual(["PUT", "POST"], [r["method"] for r in RECORDED])
 
+    @requires_brotli
     def test_mislabeled_brotli_publish_without_logger_raises_and_requeues(self):
         global WRITE_BR
         context = self._create_context()
@@ -221,6 +227,7 @@ class LocalServerIntegrationTest(unittest.TestCase):
         self.assertEqual(2, len(writes))
         self.assertEqual(writes[0], writes[1])
 
+    @requires_brotli
     def test_mislabeled_brotli_publish_response_requeues_goal(self):
         global WRITE_BR
         logger = RecordingLogger()
@@ -491,6 +498,7 @@ class LocalServerIntegrationTest(unittest.TestCase):
         self.assertIs(variant == 2,
                       context.peek_variable_value("refreshed", False))
 
+    @requires_brotli
     def test_context_fetch_negotiates_and_decodes_brotli(self):
         # The cross-SDK contextFetchBrotli probe.
         for header in self._compressed_context_round(
@@ -516,6 +524,7 @@ class LocalServerIntegrationTest(unittest.TestCase):
         context.wait_until_ready_async().result(timeout=10)
         return context
 
+    @requires_brotli
     def test_context_fetch_of_a_corrupt_br_body_fails_the_context(self):
         for body in (b'not brotli', b'{"experiments": []}'):
             with self.subTest(body=body):
@@ -547,6 +556,7 @@ class LocalServerIntegrationTest(unittest.TestCase):
                                         if r["method"] == "GET"])
         context.close()
 
+    @requires_brotli
     def test_refresh_of_a_corrupt_br_body_raises_and_keeps_the_data(self):
         for body in (b'not brotli', b'{"experiments": []}'):
             with self.subTest(body=body):
@@ -582,6 +592,13 @@ class LocalServerIntegrationTest(unittest.TestCase):
                                                if r['method'] == 'GET'])
         self._assert_assignment(context, 2, 2)
         context.close()
+
+    @without_brotli
+    def test_plain_install_falls_back_to_gzip(self):
+        # Without the extra, a server preferring br serves gzip, as in 0.5.0.
+        for header in self._compressed_context_round(
+                ["br", "gzip", "identity"], "gzip"):
+            self.assertFalse(accepts(header, "br"), header)
 
     def test_context_fetch_without_content_encoding(self):
         self._compressed_context_round(["identity"], "identity")

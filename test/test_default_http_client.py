@@ -23,9 +23,11 @@ from sdk.default_http_client_config import DefaultHTTPClientConfig
 from test.accept_encoding import accepts
 
 from packaging.markers import Marker
+from packaging.requirements import Requirement
 from packaging.version import Version
 
 from test import requirements_lock
+from test.brotli_support import requires_brotli, without_brotli
 
 # Pin the complete markers so neither the package nor the lock can change
 # the codec selected on Intel macOS PyPy independently of the other.
@@ -256,9 +258,11 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
         self.assertEqual(200, response.status_code)
         return response
 
-    def test_brotli_codec_is_installed_with_the_sdk(self):
+    @requires_brotli
+    def test_brotli_codec_is_installed_with_the_extra(self):
         importlib.import_module(_required_codec())
 
+    @requires_brotli
     def test_brotli_codec_meets_the_declared_floor(self):
         # urllib3 may independently prefer a separately installed codec.
         name = _required_codec()
@@ -266,29 +270,54 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
         floor, _ = _CODEC_REQUIREMENTS[name]
         self.assertGreaterEqual(Version(version), Version(floor))
 
-    def test_installed_package_requires_the_codec_without_extras(self):
-        # A default install (no extras) must pull in a patched codec
-        # (CVE-2026-111497): brotli on CPython and on PyPy for Intel macOS
-        # (the only codec with a PyPy wheel there), brotlicffi elsewhere,
-        # as in urllib3's `brotli` extra. The markers are complementary, so
-        # exactly one applies, and neither is behind an extra. Read from the
-        # installed distribution, not an egg-info left in the source tree.
+    def _installed_requirements(self):
+        # Read from the installed distribution, not an egg-info left in the
+        # source tree.
         repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         dists = [d for d in importlib.metadata.distributions()
                  if (d.metadata['Name'] or '').lower() == 'absmartly'
                  and os.path.abspath(str(d.locate_file(''))) != repo]
         if not dists:
             self.skipTest('ABSmartly is not installed outside the source')
-        requires = dists[0].requires or []
-        codecs = sorted(r for r in requires if r.startswith('brotli'))
-        self.assertEqual(
-            sorted(f'{name}>={floor}; {marker}' for name, (floor, marker)
-                   in _CODEC_REQUIREMENTS.items()), codecs)
+        return [Requirement(r) for r in dists[0].requires or []]
 
-    def test_requirements_lock_pins_patched_codecs(self):
+    def test_plain_install_has_the_released_dependencies(self):
+        # `pip install absmartly` keeps 0.5.0's dependencies: no codec.
+        plain = [r for r in self._installed_requirements()
+                 if r.marker is None or 'extra ==' not in str(r.marker)]
+        self.assertEqual(['jsons>=1.6.3', 'requests>=2.28.1',
+                          'urllib3>=1.26.12'],
+                         sorted(str(r) for r in plain))
+
+    def test_brotli_extra_requires_a_patched_codec(self):
+        # `absmartly[brotli]` adds a patched codec (CVE-2026-111497):
+        # brotli on CPython and on PyPy for Intel macOS (the only codec with
+        # a PyPy wheel there), brotlicffi elsewhere, as in urllib3's
+        # `brotli` extra. The markers are complementary, so exactly one
+        # applies.
+        extra = [r for r in self._installed_requirements()
+                 if r.marker is not None and 'extra == "brotli"' in str(r.marker)]
+        self.assertEqual(sorted(_CODEC_REQUIREMENTS),
+                         sorted(r.name for r in extra))
+        for requirement in extra:
+            floor, marker = _CODEC_REQUIREMENTS[requirement.name]
+            with self.subTest(codec=requirement.name):
+                self.assertEqual(f'>={floor}', str(requirement.specifier))
+                self.assertEqual(
+                    Marker(f'({marker}) and extra == "brotli"'),
+                    requirement.marker)
+
+    def test_requirements_lock_has_no_codec(self):
         path = os.path.join(os.path.dirname(__file__), '..',
                             'requirements.txt')
         pins = requirements_lock.read_pins(path)
+        self.assertFalse(set(_CODEC_REQUIREMENTS) & set(pins))
+
+    def test_brotli_lock_pins_patched_codecs(self):
+        path = os.path.join(os.path.dirname(__file__), '..',
+                            'requirements-brotli.txt')
+        pins = requirements_lock.read_pins(path)
+        self.assertEqual(set(_CODEC_REQUIREMENTS), set(pins))
         for name, (floor, marker) in _CODEC_REQUIREMENTS.items():
             with self.subTest(codec=name):
                 pin = pins[name]
@@ -297,11 +326,20 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
                     Version(floor))
                 self.assertEqual(Marker(marker), pin.marker)
 
+    @without_brotli
+    def test_plain_install_does_not_advertise_br(self):
+        self.fetch()
+        header = _EncodingHandler.accept_encoding[0]
+        self.assertTrue(accepts(header, 'gzip'), header)
+        self.assertFalse(accepts(header, 'br'), header)
+
+    @requires_brotli
     @unittest.skipUnless(os.environ.get('SDK_TEST_BOTH_BROTLI_CODECS') == '1',
                          'requires the isolated dual-codec test environment')
     def test_sdk_preserves_decoder_and_negotiation_with_both_codecs(self):
         self._compare_codec_selection(self.url.removesuffix('/v1/context'))
 
+    @requires_brotli
     @unittest.skipUnless(
         os.environ.get('SDK_TEST_BOTH_BROTLI_CODECS') == '1'
         or os.environ.get('SDK_TEST_DEFAULT_BROTLI_HTTPS') == '1',
@@ -552,12 +590,14 @@ print(selected.__name__, *sorted(codecs & sys.modules.keys()))
                 self.assertEqual('tls-wire-probe', goal['name'])
                 self.assertEqual({'value': 42}, goal['properties'])
 
+    @requires_brotli
     def test_get_advertises_gzip_and_br(self):
         self.fetch()
         header = _EncodingHandler.accept_encoding[0]
         self.assertTrue(accepts(header, 'gzip'), header)
         self.assertTrue(accepts(header, 'br'), header)
 
+    @requires_brotli
     def test_get_decodes_a_br_response(self):
         _EncodingHandler.force = 'br'
         with warnings.catch_warnings():

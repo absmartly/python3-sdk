@@ -461,12 +461,18 @@ class LocalServerIntegrationTest(unittest.TestCase):
         self.assertIsInstance(context.ready_error,
                               requests.exceptions.ContentDecodingError)
         self.assertTrue(logger.error_logged.wait(timeout=10))
-        errors = [data for event, data in logger.events
-                  if event == EventType.ERROR]
-        self.assertEqual(1, len(errors))
-        self.assertIs(context.ready_error, errors[0])
-        self.assertEqual(["br"], [r["served"] for r in RECORDED
-                                  if r["method"] == "GET"])
+        self.assertEqual([(EventType.ERROR, context.ready_error)], logger.events)
+        CONTEXT["experiments"] = [
+            self._experiment("exp_compressed", 1, [0, 1])]
+        INVALID_BR = None
+        context.refresh_async().result(timeout=10)
+        self.assertFalse(context.is_failed())
+        self.assertIsNone(context.ready_error)
+        self.assertEqual(1, context.peek_treatment("exp_compressed"))
+        self.assertEqual([EventType.ERROR, EventType.REFRESH],
+                         [event for event, _ in logger.events])
+        self.assertEqual(["br", "br"], [r["served"] for r in RECORDED
+                                        if r["method"] == "GET"])
         context.close()
 
     def test_refresh_of_a_corrupt_br_body_raises_and_keeps_the_data(self):

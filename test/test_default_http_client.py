@@ -204,9 +204,13 @@ class _EncodingHandler(BaseHTTPRequestHandler):
         self.other_requests.append((self.command,
                                     self.headers.get('Accept-Encoding')))
         self.send_response(200)
-        self.send_header('Content-Length', '2')
+        body = b'{}'
+        if self.command in ('PUT', 'POST'):
+            self.send_header('Content-Encoding', 'br')
+            body = _CONTEXT_BR
+        self.send_header('Content-Length', str(len(body)))
         self.end_headers()
-        self.wfile.write(b'{}')
+        self.wfile.write(body)
 
     do_PUT = do_POST = _record_other_request
 
@@ -322,9 +326,14 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
                                           daemon=True)
                 thread.start()
                 try:
+                    url = f'https://127.0.0.1:{server.server_port}'
+                    with patch.dict(os.environ):
+                        os.environ.pop('REQUESTS_CA_BUNDLE', None)
+                        os.environ.pop('CURL_CA_BUNDLE', None)
+                        with self.assertRaises(requests.exceptions.SSLError):
+                            self.client.get(url + '/context', {}, {})
                     with patch.dict(os.environ, {'REQUESTS_CA_BUNDLE': cert}):
-                        self._compare_codec_selection(
-                            f'https://127.0.0.1:{server.server_port}')
+                        self._compare_codec_selection(url)
                 finally:
                     server.shutdown()
                     thread.join(timeout=10)
@@ -395,10 +404,14 @@ with patch.object(selected, 'Decompressor',
         assert context.get_data().experiments[0].iteration == 2
         assert context.peek_treatment('compressed') == 0
         if url.startswith('https:'):
-            context.track('wire-test', {})
-            context.publish()
+            from sdk.json.publish_event import PublishEvent
+
+            published = sdk.client.publish(PublishEvent()).result(timeout=5)
+            assert published.experiments[0].name == 'exp_br_1'
             http_client = sdk.client.http_client
-            http_client.post(url + '/context', {}, {}, bytearray(b'{}')).raise_for_status()
+            response = http_client.post(url + '/context', {}, {}, bytearray(b'{}'))
+            response.raise_for_status()
+            assert response.json()['experiments'][0]['name'] == 'exp_br_1'
             http_client.get(url + '/encoding-override', {},
                             {'Accept-Encoding': 'identity'}).raise_for_status()
         context.close()
@@ -409,8 +422,10 @@ with patch.object(selected, 'Decompressor',
         assert decoder.called, 'Requests did not use its selected decoder'
         if url.startswith('https:'):
             for method in ('PUT', 'POST'):
-                requests.request(method, url + '/context', data=b'{}',
-                                 timeout=5).raise_for_status()
+                response = requests.request(method, url + '/context',
+                                            data=b'{}', timeout=5)
+                response.raise_for_status()
+                assert response.json()['experiments'][0]['name'] == 'exp_br_1'
             requests.get(url + '/encoding-override', timeout=5,
                          headers={'Accept-Encoding': 'identity'}).raise_for_status()
 assert urllib3.response.brotli is selected

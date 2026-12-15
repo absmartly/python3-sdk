@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.5.1 (unreleased)
+## 0.5.1 (2026-12-15)
 
 ### Added
 - Opt-in Brotli support for context responses: `pip install --upgrade "absmartly[brotli]>=0.5.1"` (the floor keeps an existing 0.5.0 install from staying put without the extra). The `brotli` extra installs a patched codec, `brotli >= 1.2.1` on CPython (and on PyPy for Intel macOS) or `brotlicffi >= 1.2.1.0` on other interpreters. These are the first releases fixing CVE-2026-111497 / GHSA-9v8h-qqgm-4m35. With a codec importable, `requests`/`urllib3` advertise `br` and decode `br` responses through their normal decoder selection. urllib3 2.6 and later can pass per-read output limits to compatible codecs; this is not a hard cap on an individual decode call or on the total context size. Older supported urllib3 versions decode Brotli without passing such limits. `requirements-brotli.txt` pins the extra's codecs for use with `requirements.txt`. A plain `pip install absmartly` keeps 0.5.0's dependencies: no codec, and no new compile requirement on any target. Without a codec the SDK behaves as 0.5.0 did and does not advertise `br`. The SDK code is unchanged: 0.5.0 with a Brotli codec installed by hand already behaved as described below, so the points under Changed describe what enabling the extra changes for a plain 0.5.0 install.

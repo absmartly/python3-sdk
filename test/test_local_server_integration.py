@@ -194,7 +194,7 @@ class LocalServerIntegrationTest(unittest.TestCase):
         from urllib3.response import brotli
 
         global WRITE_BR
-        payload = {"experiments": [self._experiment("ack", 1, [1, 0])]}
+        payload = {"experiments": [self._experiment("ack", 1, [1, 0, 0])]}
         WRITE_BR = brotli.compress(json.dumps(payload).encode("utf-8"))
         sdk = ABsmartly.create(endpoint=self.base_url, api_key="test-api-key",
                                application="website", environment="dev")
@@ -205,6 +205,21 @@ class LocalServerIntegrationTest(unittest.TestCase):
         response.raise_for_status()
         self.assertEqual(payload, response.json())
         self.assertEqual(["PUT", "POST"], [r["method"] for r in RECORDED])
+
+    def test_mislabeled_brotli_publish_without_logger_raises_and_requeues(self):
+        global WRITE_BR
+        context = self._create_context()
+        context.track("payment", {"value": 99})
+        WRITE_BR = b'{"experiments": []}'
+        with self.assertRaises(requests.exceptions.ContentDecodingError):
+            context.publish()
+        self.assertEqual(1, context.get_pending_count())
+        WRITE_BR = None
+        context.publish()
+        context.close()
+        writes = [r["body"]["goals"] for r in RECORDED if r["method"] == "PUT"]
+        self.assertEqual(2, len(writes))
+        self.assertEqual(writes[0], writes[1])
 
     def test_mislabeled_brotli_publish_response_requeues_goal(self):
         global WRITE_BR
@@ -437,18 +452,15 @@ class LocalServerIntegrationTest(unittest.TestCase):
     def _compressed_context_round(self, encodings, expected_served):
         ENCODINGS[:] = encodings
         CONTEXT["experiments"] = [
-            self._experiment("exp_compressed", 1, [0, 1])]
+            self._experiment("exp_compressed", 1, [0, 1, 0])]
         context = self._create_context()
         self.assertFalse(context.is_failed())
-        self.assertEqual(1, context.get_data().experiments[0].iteration)
-        self.assertEqual(1, context.peek_treatment("exp_compressed"))
+        self._assert_assignment(context, 1, 1)
 
         CONTEXT["experiments"] = [
-            self._experiment("exp_compressed", 2, [1, 0])]
+            self._experiment("exp_compressed", 2, [0, 0, 1])]
         context.refresh_async().result(timeout=10)
-        self.assertEqual(["exp_compressed"], context.get_experiments())
-        self.assertEqual(2, context.get_data().experiments[0].iteration)
-        self.assertEqual(0, context.peek_treatment("exp_compressed"))
+        self._assert_assignment(context, 2, 2)
         context.close()
 
         gets = [r for r in RECORDED if r["method"] == "GET"]
@@ -460,14 +472,24 @@ class LocalServerIntegrationTest(unittest.TestCase):
     def _experiment(name, iteration, split):
         # A one-sided split decides the variant, so it tells which context
         # body the SDK decoded; the new iteration makes refresh reassign.
+        # Variant C is neither the control fallback nor iteration 1's
+        # variant, and only it defines `refreshed`.
         return {
             "id": 1, "name": name, "iteration": iteration,
             "unitType": "user_id", "seedHi": 0, "seedLo": 0, "split": split,
             "trafficSeedHi": 0, "trafficSeedLo": 0, "trafficSplit": [0, 1],
             "fullOnVariant": 0, "applications": [{"name": "website"}],
             "variants": [{"name": "A", "config": None},
-                         {"name": "B", "config": None}],
+                         {"name": "B", "config": None},
+                         {"name": "C", "config": '{"refreshed": true}'}],
         }
+
+    def _assert_assignment(self, context, iteration, variant):
+        self.assertEqual(["exp_compressed"], context.get_experiments())
+        self.assertEqual(iteration, context.get_data().experiments[0].iteration)
+        self.assertEqual(variant, context.peek_treatment("exp_compressed"))
+        self.assertIs(variant == 2,
+                      context.peek_variable_value("refreshed", False))
 
     def test_context_fetch_negotiates_and_decodes_brotli(self):
         # The cross-SDK contextFetchBrotli probe.
@@ -513,12 +535,12 @@ class LocalServerIntegrationTest(unittest.TestCase):
         self.assertTrue(logger.error_logged.wait(timeout=10))
         self.assertEqual([(EventType.ERROR, context.ready_error)], logger.events)
         CONTEXT["experiments"] = [
-            self._experiment("exp_compressed", 1, [0, 1])]
+            self._experiment("exp_compressed", 1, [0, 1, 0])]
         INVALID_BR = None
         context.refresh_async().result(timeout=10)
         self.assertFalse(context.is_failed())
         self.assertIsNone(context.ready_error)
-        self.assertEqual(1, context.peek_treatment("exp_compressed"))
+        self._assert_assignment(context, 1, 1)
         self.assertEqual([EventType.ERROR, EventType.REFRESH],
                          [event for event, _ in logger.events])
         self.assertEqual(["br", "br"], [r["served"] for r in RECORDED
@@ -536,32 +558,29 @@ class LocalServerIntegrationTest(unittest.TestCase):
         INVALID_BR = None
         ENCODINGS[:] = ["br", "gzip", "identity"]
         CONTEXT["experiments"] = [
-            self._experiment("exp_compressed", 1, [0, 1])]
+            self._experiment("exp_compressed", 1, [0, 1, 0])]
         logger = RecordingLogger()
         context = self._create_context(logger)
         self.assertTrue(logger.ready_logged.wait(timeout=10))
-        self.assertEqual(1, context.peek_treatment("exp_compressed"))
+        self._assert_assignment(context, 1, 1)
 
         INVALID_BR = body
         CONTEXT["experiments"] = [
-            self._experiment("exp_compressed", 2, [1, 0])]
+            self._experiment("exp_compressed", 2, [0, 0, 1])]
         with self.assertRaises(requests.exceptions.ContentDecodingError) as raised:
             context.refresh_async().result(timeout=10)
         self.assertEqual([EventType.READY, EventType.ERROR],
                          [event for event, _ in logger.events])
         self.assertIs(raised.exception, logger.events[-1][1])
         self.assertFalse(context.is_failed())
-        self.assertEqual(["exp_compressed"], context.get_experiments())
-        self.assertEqual(1, context.get_data().experiments[0].iteration)
-        self.assertEqual(1, context.peek_treatment("exp_compressed"))
+        self._assert_assignment(context, 1, 1)
         INVALID_BR = None
         context.refresh_async().result(timeout=10)
         self.assertEqual([EventType.READY, EventType.ERROR, EventType.REFRESH],
                          [event for event, _ in logger.events])
         self.assertEqual(['br', 'br', 'br'], [r['served'] for r in RECORDED
                                                if r['method'] == 'GET'])
-        self.assertEqual(2, context.get_data().experiments[0].iteration)
-        self.assertEqual(0, context.peek_treatment("exp_compressed"))
+        self._assert_assignment(context, 2, 2)
         context.close()
 
     def test_context_fetch_without_content_encoding(self):

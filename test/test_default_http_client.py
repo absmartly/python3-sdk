@@ -4,7 +4,6 @@ import importlib.metadata
 import json
 import os
 import platform
-import re
 import shutil
 import ssl
 import subprocess
@@ -23,10 +22,10 @@ from sdk.default_http_client import DefaultHTTPClient
 from sdk.default_http_client_config import DefaultHTTPClientConfig
 from test.accept_encoding import accepts
 
-try:
-    from packaging.version import Version
-except ImportError:
-    Version = None
+from packaging.markers import Marker
+from packaging.version import Version
+
+from test import requirements_lock
 
 # Pin the complete markers so neither the package nor the lock can change
 # the codec selected on Intel macOS PyPy independently of the other.
@@ -49,17 +48,6 @@ def _required_codec():
             and platform.machine() == 'x86_64'):
         return 'brotli'
     return 'brotlicffi'
-
-
-def _version_parts(version):
-    return tuple(int(part) for part in version.split('.'))
-
-
-def _lock_version_meets_floor(version, floor):
-    parts, minimum = _version_parts(version), _version_parts(floor)
-    width = max(len(parts), len(minimum))
-    return (parts + (0,) * (width - len(parts))
-            >= minimum + (0,) * (width - len(minimum)))
 
 
 class _Handler(BaseHTTPRequestHandler):
@@ -171,38 +159,62 @@ _CONTEXT_BR = bytes.fromhex(
     '5746fcfdce50e4871a4f41178e210253245652dd01')
 
 
+def _experiment_payload(iteration, split):
+    """One experiment whose served variant shows which payload was applied.
+
+    Variant 2 (iteration 2) is neither the control fallback nor the variant
+    of iteration 1, and only it defines the `refreshed` variable.
+    """
+    return {'experiments': [{
+        'id': 1, 'name': 'compressed', 'iteration': iteration,
+        'unitType': 'user_id', 'split': split, 'seedHi': 0, 'seedLo': 0,
+        'trafficSeedHi': 0, 'trafficSeedLo': 0, 'trafficSplit': [0, 1],
+        'fullOnVariant': 0, 'applications': [{'name': 'website'}],
+        'variants': [{'name': 'A', 'config': None},
+                     {'name': 'B', 'config': None},
+                     {'name': 'C', 'config': '{"refreshed": true}'}],
+    }]}
+
+
 class _EncodingHandler(BaseHTTPRequestHandler):
+    """Loopback collector. GETs of /v1/context serve `force` coding; every
+    other path is a probe whose responses come from `routes`, keyed by
+    path, and whose requests are recorded under that path."""
     accept_encoding = []
     force = None
-    br_bodies = ()
-    other_requests = []
-    bad_fetches = {}
+    # path -> list of (content_encoding or None, body) served in order; the
+    # last entry repeats.
+    routes = {}
+    requests = {}
+
+    def _route(self):
+        path = self.path.split('?', 1)[0]
+        length = int(self.headers.get('Content-Length') or 0)
+        body = self.rfile.read(length) if length else b''
+        seen = self.requests.setdefault(path, [])
+        seen.append((self.command, self.headers.get('Accept-Encoding'), body))
+        responses = self.routes[path]
+        coding, payload = responses[min(len(seen), len(responses)) - 1]
+        if callable(payload):
+            coding, payload = payload(self)
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/json')
+        if coding is not None:
+            self.send_header('Content-Encoding', coding)
+        self.send_header('Content-Length', str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
 
     def do_GET(self):
-        path = self.path.split('?', 1)[0]
-        if path in ('/invalid-br/context', '/failed-br-refresh/context'):
-            count = self.bad_fetches.get(path, 0)
-            self.bad_fetches[path] = count + 1
-            body = _CONTEXT.encode('utf-8')
-            if path == '/failed-br-refresh/context' and count % 2 == 0:
-                body = self.br_bodies[0]
-            self.send_response(200)
-            self.send_header('Content-Encoding', 'br')
-            self.send_header('Content-Length', str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            return
-        if self.path == '/encoding-override':
-            self._record_other_request()
+        if self.path.split('?', 1)[0] != '/v1/context':
+            self._route()
             return
         _EncodingHandler.accept_encoding.append(
             self.headers.get('Accept-Encoding'))
         body = _CONTEXT.encode('utf-8')
         coding = _EncodingHandler.force
         if coding == 'br':
-            index = len(_EncodingHandler.accept_encoding) - 1
-            bodies = _EncodingHandler.br_bodies
-            body = bodies[index] if bodies else _CONTEXT_BR
+            body = _CONTEXT_BR
         elif coding == 'gzip':
             body = gzip.compress(body)
         self.send_response(200)
@@ -213,22 +225,7 @@ class _EncodingHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _record_other_request(self):
-        request_body = self.rfile.read(int(self.headers.get('Content-Length', 0)))
-        self.other_requests.append((self.command,
-                                    self.headers.get('Accept-Encoding'),
-                                    request_body))
-        self.send_response(200)
-        body = b'{}'
-        if (self.command in ('PUT', 'POST')
-                and accepts(self.headers.get('Accept-Encoding'), 'br')):
-            self.send_header('Content-Encoding', 'br')
-            body = _CONTEXT_BR
-        self.send_header('Content-Length', str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
-
-    do_PUT = do_POST = _record_other_request
+    do_PUT = do_POST = _route
 
     def log_message(self, *args):
         pass
@@ -242,9 +239,8 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
     def setUp(self):
         _EncodingHandler.accept_encoding = []
         _EncodingHandler.force = None
-        _EncodingHandler.br_bodies = ()
-        _EncodingHandler.other_requests = []
-        _EncodingHandler.bad_fetches = {}
+        _EncodingHandler.routes = {}
+        _EncodingHandler.requests = {}
         self.server = HTTPServer(('127.0.0.1', 0), _EncodingHandler)
         threading.Thread(target=self.server.serve_forever,
                          daemon=True).start()
@@ -263,7 +259,6 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
     def test_brotli_codec_is_installed_with_the_sdk(self):
         importlib.import_module(_required_codec())
 
-    @unittest.skipIf(Version is None, "packaging test dependency not installed")
     def test_brotli_codec_meets_the_declared_floor(self):
         # urllib3 may independently prefer a separately installed codec.
         name = _required_codec()
@@ -293,26 +288,14 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
     def test_requirements_lock_pins_patched_codecs(self):
         path = os.path.join(os.path.dirname(__file__), '..',
                             'requirements.txt')
-        pins = {}
-        with open(path, encoding='utf-8') as f:
-            for line in f:
-                match = re.match(r'^\s*(brotlicffi|brotli)(?![\w.-])',
-                                 line, re.IGNORECASE)
-                if not match:
-                    continue
-                name = match[1].lower()
-                self.assertNotIn(name, pins, f'Duplicate codec pin: {line}')
-                specifier, _, marker = line[match.end():].partition(';')
-                pin = re.fullmatch(r'\s*==\s*([0-9.]+)\s*', specifier)
-                self.assertIsNotNone(pin, f'Expected exact codec pin: {line}')
-                pins[name] = pin[1], marker.strip()
-        self.assertEqual(set(_CODEC_REQUIREMENTS), set(pins))
+        pins = requirements_lock.read_pins(path)
         for name, (floor, marker) in _CODEC_REQUIREMENTS.items():
             with self.subTest(codec=name):
-                version, locked_marker = pins[name]
-                self.assertTrue(_lock_version_meets_floor(version, floor),
-                                f'{version} is below {floor}')
-                self.assertEqual(marker, locked_marker)
+                pin = pins[name]
+                self.assertGreaterEqual(
+                    Version(requirements_lock.exact_version(pin)),
+                    Version(floor))
+                self.assertEqual(Marker(marker), pin.marker)
 
     @unittest.skipUnless(os.environ.get('SDK_TEST_BOTH_BROTLI_CODECS') == '1',
                          'requires the isolated dual-codec test environment')
@@ -358,28 +341,45 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
     def _compare_codec_selection(self, url):
         from urllib3 import response
 
-        codec = response.brotli
+        compress = response.brotli.compress
 
-        _EncodingHandler.force = 'br'
-        _EncodingHandler.br_bodies = tuple(
-            codec.compress(json.dumps({'experiments': [{
-                'id': 1, 'name': 'compressed', 'iteration': iteration,
-                'unitType': 'user_id', 'split': split, 'seedHi': 0,
-                'seedLo': 0, 'trafficSeedHi': 0, 'trafficSeedLo': 0,
-                'trafficSplit': [0, 1], 'fullOnVariant': 0,
-                'applications': [{'name': 'website'}],
-                'variants': [{'name': 'A'}, {'name': 'B'}],
-            }]}).encode('utf-8'))
-            for iteration, split in [(1, [0, 1])] + [(1, [0, 1]), (2, [1, 0])] * 2
-        )
+        def br(payload):
+            return 'br', compress(json.dumps(payload).encode('utf-8'))
+
+        def negotiated(payload):
+            # br only when the request offers it, else identity.
+            def respond(handler):
+                if accepts(handler.headers.get('Accept-Encoding'), 'br'):
+                    return br(payload)
+                return None, json.dumps(payload).encode('utf-8')
+            return [(None, respond)]
+
+        first, refreshed = _experiment_payload(1, [0, 1, 0]), \
+            _experiment_payload(2, [0, 0, 1])
+        acknowledgement = {'experiments': [{'name': 'ack'}]}
+        mislabeled = (('br', json.dumps(first).encode('utf-8')),)
+        modes = ('requests', 'sdk-first', 'requests-first')
+        for mode in modes:
+            prefix = f'/{mode}'
+            _EncodingHandler.routes.update({
+                f'{prefix}/context': [br(first), br(refreshed)],
+                f'{prefix}/write/context': negotiated(acknowledgement),
+                f'{prefix}/encoding-override': negotiated(acknowledgement),
+                f'{prefix}/invalid-br/context': list(mislabeled),
+                f'{prefix}/failed-br-refresh/context': [br(first)]
+                + list(mislabeled),
+            })
         probe = """
 import importlib.util
+import json
 import os
 import sys
 import warnings
 from unittest.mock import patch
 
-mode, url, *expected = sys.argv[1:]
+mode, url, refreshed, *expected = sys.argv[1:]
+refreshed = json.loads(refreshed)
+base = f'{url}/{mode}'
 codecs = {'brotli', 'brotlicffi'}
 assert not {'requests', 'urllib3', 'brotli', 'brotlicffi'} & sys.modules.keys()
 if os.environ.get('SDK_TEST_BOTH_BROTLI_CODECS') == '1':
@@ -403,66 +403,81 @@ assert selected.__name__ in ('brotli', 'brotlicffi')
 if expected:
     assert selected.__name__ == expected[0]
     assert sorted(codecs & sys.modules.keys()) == expected[1:]
+https = url.startswith('https:')
+payload = b'{"probe": "post"}'
+
+
+def check_assignment(context, iteration, variant):
+    # A served variant that is neither control nor the other payload's
+    # variant, with its variable, proves the experiment resolved.
+    assert context.get_data().experiments[0].iteration == iteration
+    assert context.get_experiments() == ['compressed']
+    assert context.peek_treatment('compressed') == variant
+    assert context.peek_variable_value('refreshed', False) is (variant == 2)
+
+
 with patch.object(selected, 'Decompressor',
                   wraps=selected.Decompressor) as decoder:
     if mode != 'requests':
-        sdk = ABsmartly.create(endpoint=url, api_key='test',
+        sdk = ABsmartly.create(endpoint=base, api_key='test',
                               application='website', environment='dev')
         config = ContextConfig()
         config.units = {'user_id': '123456789'}
         context = sdk.create_context(config)
         context.wait_until_ready_async().result(timeout=5)
         assert decoder.called, 'create did not use the Requests decoder'
-        assert context.get_data().experiments[0].iteration == 1
-        assert context.peek_treatment('compressed') == 1
+        check_assignment(context, 1, 1)
         decoder.reset_mock()
         context.refresh_async().result(timeout=5)
         assert decoder.called, 'refresh did not use the Requests decoder'
-        assert context.get_data().experiments[0].iteration == 2
-        assert context.peek_treatment('compressed') == 0
-        if url.startswith('https:'):
-            from sdk.json.publish_event import PublishEvent
-
-            context.track('tls-wire-probe', {'value': 42})
-            context.publish_async().result(timeout=5)
-            published = sdk.client.publish(PublishEvent()).result(timeout=5)
-            assert published.experiments[0].name == 'exp_br_1'
-            http_client = sdk.client.http_client
-            payload = bytearray(b'{"probe": "post"}')
-            response = http_client.post(url + '/context', {}, {}, payload)
-            response.raise_for_status()
-            assert response.json()['experiments'][0]['name'] == 'exp_br_1'
-            http_client.get(url + '/encoding-override', {},
-                            {'Accept-Encoding': 'identity'}).raise_for_status()
-            for method in (http_client.put, http_client.post):
-                response = method(url + '/context', {},
-                                  {'Accept-Encoding': 'identity'}, payload)
-                response.raise_for_status()
-                assert response.json() == {}
-                assert 'Content-Encoding' not in response.headers
-
+        check_assignment(context, 2, 2)
+        context.close()
+        if https:
             from sdk.context_event_logger import EventType
             from test.test_local_server_integration import RecordingLogger
 
-            def context_at(path, logger=None):
-                client = ABsmartly.create(endpoint=url + path, api_key='test',
-                                         application='website', environment='dev',
-                                         event_logger=logger)
-                result = client.create_context(config)
-                result.wait_until_ready_async().result(timeout=5)
-                return result
+            def client_at(path, logger=None):
+                return ABsmartly.create(endpoint=base + path, api_key='test',
+                                        application='website',
+                                        environment='dev',
+                                        event_logger=logger)
 
-            failed = context_at('/invalid-br')
+            writer = client_at('/write')
+            from sdk.default_context_data_deserializer import \\
+                DefaultContextDataDeserializer
+            data = json.dumps(refreshed).encode('utf-8')
+            data = DefaultContextDataDeserializer().deserialize(
+                data, 0, len(data))
+            context = writer.create_context_with(config, data)
+            context.track('tls-wire-probe', {'value': 42})
+            context.publish_async().result(timeout=5)
+            context.close()
+            http_client = writer.client.http_client
+            response = http_client.post(base + '/write/context', {}, {},
+                                        payload)
+            response.raise_for_status()
+            assert response.json() == {'experiments': [{'name': 'ack'}]}
+            http_client.get(base + '/encoding-override', {},
+                            {'Accept-Encoding': 'identity'}).raise_for_status()
+            for method in (http_client.put, http_client.post):
+                response = method(base + '/write/context', {},
+                                  {'Accept-Encoding': 'identity'}, payload)
+                response.raise_for_status()
+                assert 'Content-Encoding' not in response.headers
+
+            failed = client_at('/invalid-br').create_context(config)
+            failed.wait_until_ready_async().result(timeout=5)
             assert failed.is_failed()
             assert isinstance(failed.ready_error,
                               requests.exceptions.ContentDecodingError)
             failed.close()
 
             logger = RecordingLogger()
-            retained = context_at('/failed-br-refresh', logger)
+            retained = client_at('/failed-br-refresh', logger)\
+                .create_context(config)
+            retained.wait_until_ready_async().result(timeout=5)
             assert logger.ready_logged.wait(timeout=5)
             before = retained.get_data()
-            assert before.experiments[0].iteration == 1
             try:
                 retained.refresh_async().result(timeout=5)
             except requests.exceptions.ContentDecodingError as error:
@@ -473,58 +488,69 @@ with patch.object(selected, 'Decompressor',
                 raise AssertionError('Mislabeled HTTPS refresh succeeded')
             assert not retained.is_failed()
             assert retained.get_data() is before
-            assert retained.peek_treatment('compressed') == 1
+            check_assignment(retained, 1, 1)
             retained.close()
-        context.close()
     else:
-        response = requests.get(url + '/context', timeout=5)
+        response = requests.get(base + '/context', timeout=5)
         response.raise_for_status()
         assert response.json()['experiments'][0]['iteration'] == 1
         assert decoder.called, 'Requests did not use its selected decoder'
-        if url.startswith('https:'):
+        if https:
             for method in ('PUT', 'POST'):
-                response = requests.request(method, url + '/context',
-                                            data=b'{"probe": "post"}', timeout=5)
+                response = requests.request(method, base + '/write/context',
+                                            data=payload, timeout=5)
                 response.raise_for_status()
-                assert response.json()['experiments'][0]['name'] == 'exp_br_1'
-            requests.get(url + '/encoding-override', timeout=5,
+                assert response.json() == {'experiments': [{'name': 'ack'}]}
+            requests.get(base + '/encoding-override', timeout=5,
                          headers={'Accept-Encoding': 'identity'}).raise_for_status()
             for method in ('PUT', 'POST'):
-                response = requests.request(method, url + '/context', timeout=5,
-                                            headers={'Accept-Encoding': 'identity'},
-                                            data=b'{"probe": "post"}')
+                response = requests.request(method, base + '/write/context',
+                                            timeout=5, data=payload,
+                                            headers={'Accept-Encoding': 'identity'})
                 response.raise_for_status()
-                assert response.json() == {}
+                assert 'Content-Encoding' not in response.headers
 assert urllib3.response.brotli is selected
 if expected:
     assert sorted(codecs & sys.modules.keys()) == expected[1:]
 print(selected.__name__, *sorted(codecs & sys.modules.keys()))
 """
         command = [sys.executable, '-c', probe]
-        baseline_selection = subprocess.check_output(command + ['requests', url],
-                                        text=True, timeout=15).split()
-        for mode in ('sdk-first', 'requests-first'):
+        baseline_selection = subprocess.check_output(
+            command + ['requests', url, json.dumps(refreshed)], text=True,
+            timeout=15).split()
+        for mode in modes[1:]:
             with self.subTest(import_order=mode):
-                subprocess.run(command + [mode, url] + baseline_selection,
-                               check=True, timeout=15)
-        baseline, *sdk_headers = _EncodingHandler.accept_encoding
+                run = subprocess.run(
+                    command + [mode, url, json.dumps(refreshed)]
+                    + baseline_selection,
+                    capture_output=True, text=True, timeout=15)
+                self.assertEqual(0, run.returncode, run.stderr)
+        seen = _EncodingHandler.requests
+        baseline = seen['/requests/context'][0][1]
         self.assertTrue(accepts(baseline, 'br'), baseline)
-        self.assertEqual([baseline] * 4, sdk_headers)
-        if url.startswith('https:'):
-            requests_methods = [('PUT', baseline), ('POST', baseline),
-                                ('GET', 'identity'), ('PUT', 'identity'),
-                                ('POST', 'identity')]
-            sdk_methods = [('PUT', baseline)] + requests_methods
-            self.assertEqual(requests_methods + sdk_methods * 2,
+        for mode in modes[1:]:
+            self.assertEqual([baseline] * 2, [encoding for _, encoding, _
+                                              in seen[f'/{mode}/context']])
+        if not url.startswith('https:'):
+            return
+        overrides = [('PUT', 'identity'), ('POST', 'identity')]
+        for mode in modes:
+            writes = seen[f'/{mode}/write/context']
+            sdk = mode != 'requests'
+            negotiated = [('PUT', baseline), ('POST', baseline)]
+            self.assertEqual(negotiated + overrides,
+                             [(method, encoding)
+                              for method, encoding, _ in writes])
+            publish, *probes = writes if sdk else (None, *writes[1:])
+            bodies = [body for _, _, body in (probes if sdk else writes)]
+            self.assertEqual([b'{"probe": "post"}'] * len(bodies), bodies)
+            self.assertEqual([('GET', 'identity')],
                              [(method, encoding) for method, encoding, _
-                              in _EncodingHandler.other_requests])
-            for index in (5, 11):
-                goal, = json.loads(_EncodingHandler.other_requests[index][2])['goals']
+                              in seen[f'/{mode}/encoding-override']])
+            if sdk:
+                goal, = json.loads(publish[2])['goals']
                 self.assertEqual('tls-wire-probe', goal['name'])
                 self.assertEqual({'value': 42}, goal['properties'])
-            for method, _, body in _EncodingHandler.other_requests:
-                if method == 'POST':
-                    self.assertEqual(b'{"probe": "post"}', body)
 
     def test_get_advertises_gzip_and_br(self):
         self.fetch()

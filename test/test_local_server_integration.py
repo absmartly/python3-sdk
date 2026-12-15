@@ -83,9 +83,12 @@ class _Handler(BaseHTTPRequestHandler):
 class RecordingLogger(ContextEventLogger):
     def __init__(self):
         self.events = []
+        self.error_logged = threading.Event()
 
     def handle_event(self, event_type, data):
         self.events.append((event_type, data))
+        if event_type == EventType.ERROR:
+            self.error_logged.set()
 
 
 class LocalServerIntegrationTest(unittest.TestCase):
@@ -457,7 +460,9 @@ class LocalServerIntegrationTest(unittest.TestCase):
         self.assertTrue(context.is_failed())
         self.assertIsInstance(context.ready_error,
                               requests.exceptions.ContentDecodingError)
-        errors = [data for event, data in logger.events if event == EventType.ERROR]
+        self.assertTrue(logger.error_logged.wait(timeout=10))
+        errors = [data for event, data in logger.events
+                  if event == EventType.ERROR]
         self.assertEqual(1, len(errors))
         self.assertIs(context.ready_error, errors[0])
         self.assertEqual(["br"], [r["served"] for r in RECORDED

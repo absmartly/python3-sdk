@@ -175,8 +175,12 @@ class _EncodingHandler(BaseHTTPRequestHandler):
     accept_encoding = []
     force = None
     br_bodies = ()
+    other_requests = []
 
     def do_GET(self):
+        if self.path == '/encoding-override':
+            self._record_other_request()
+            return
         _EncodingHandler.accept_encoding.append(
             self.headers.get('Accept-Encoding'))
         body = _CONTEXT.encode('utf-8')
@@ -195,6 +199,17 @@ class _EncodingHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _record_other_request(self):
+        self.rfile.read(int(self.headers.get('Content-Length', 0)))
+        self.other_requests.append((self.command,
+                                    self.headers.get('Accept-Encoding')))
+        self.send_response(200)
+        self.send_header('Content-Length', '2')
+        self.end_headers()
+        self.wfile.write(b'{}')
+
+    do_PUT = do_POST = _record_other_request
+
     def log_message(self, *args):
         pass
 
@@ -208,6 +223,7 @@ class DefaultHTTPClientContentEncodingTest(unittest.TestCase):
         _EncodingHandler.accept_encoding = []
         _EncodingHandler.force = None
         _EncodingHandler.br_bodies = ()
+        _EncodingHandler.other_requests = []
         self.server = HTTPServer(('127.0.0.1', 0), _EncodingHandler)
         threading.Thread(target=self.server.serve_forever,
                          daemon=True).start()
@@ -378,12 +394,25 @@ with patch.object(selected, 'Decompressor',
         assert decoder.called, 'refresh did not use the Requests decoder'
         assert context.get_data().experiments[0].iteration == 2
         assert context.peek_treatment('compressed') == 0
+        if url.startswith('https:'):
+            context.track('wire-test', {})
+            context.publish()
+            http_client = sdk.client.http_client
+            http_client.post(url + '/context', {}, {}, bytearray(b'{}')).raise_for_status()
+            http_client.get(url + '/encoding-override', {},
+                            {'Accept-Encoding': 'identity'}).raise_for_status()
         context.close()
     else:
         response = requests.get(url + '/context', timeout=5)
         response.raise_for_status()
         assert response.json()['experiments'][0]['iteration'] == 1
         assert decoder.called, 'Requests did not use its selected decoder'
+        if url.startswith('https:'):
+            for method in ('PUT', 'POST'):
+                requests.request(method, url + '/context', data=b'{}',
+                                 timeout=5).raise_for_status()
+            requests.get(url + '/encoding-override', timeout=5,
+                         headers={'Accept-Encoding': 'identity'}).raise_for_status()
 assert urllib3.response.brotli is selected
 if expected:
     assert sorted(codecs & sys.modules.keys()) == expected[1:]
@@ -399,6 +428,11 @@ print(selected.__name__, *sorted(codecs & sys.modules.keys()))
         baseline, *sdk_headers = _EncodingHandler.accept_encoding
         self.assertTrue(accepts(baseline, 'br'), baseline)
         self.assertEqual([baseline] * 4, sdk_headers)
+        if url.startswith('https:'):
+            requests_methods = [('PUT', baseline), ('POST', baseline),
+                                ('GET', 'identity')]
+            self.assertEqual(requests_methods * 3,
+                             _EncodingHandler.other_requests)
 
     def test_get_advertises_gzip_and_br(self):
         self.fetch()

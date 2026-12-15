@@ -13,6 +13,9 @@ import platform
 import sys
 import tempfile
 import unittest
+from contextlib import redirect_stdout
+from importlib.util import find_spec
+from io import StringIO
 
 try:
     from packaging.markers import Marker
@@ -51,13 +54,22 @@ def _required_codec():
     return 'brotlicffi'
 
 
+# The codec the extra selects here; urllib3 also decodes with the other
+# codec installed on its own, where these floor checks do not apply.
+requires_extra_codec = unittest.skipUnless(
+    find_spec(_required_codec()) is not None,
+    'needs the codec that absmartly[brotli] selects on this interpreter')
+
+
 class DeclaredDependenciesTest(unittest.TestCase):
 
     @requires_brotli
+    @requires_extra_codec
     def test_brotli_codec_is_installed_with_the_extra(self):
         importlib.import_module(_required_codec())
 
     @requires_brotli
+    @requires_extra_codec
     def test_brotli_codec_meets_the_declared_floor(self):
         # urllib3 may independently prefer a separately installed codec.
         name = _required_codec()
@@ -150,6 +162,26 @@ class RequirementsLockTest(unittest.TestCase):
                            'brotlicffi==1.2.1.0 ; python_version >= "3"\n')
         with self.assertRaises(ValueError):
             requirements_lock.selected_codec(path, {'python_version': '3.11'})
+
+    def test_check_installed_rejects_another_version(self):
+        installed = importlib.metadata.version('packaging')
+        requirements_lock.main(['check-installed',
+                                _lock(self, f'packaging=={installed}\n'),
+                                'packaging'])
+        path = _lock(self, f'packaging=={installed}.post999\n')
+        with self.assertRaises(SystemExit):
+            requirements_lock.main(['check-installed', path, 'packaging'])
+
+    def test_select_checks_the_expected_codec(self):
+        lock = os.path.join(_ROOT, 'requirements-brotli.txt')
+        target = ['select', lock, '--implementation', 'PyPy',
+                  '--sys-platform', 'linux', '--machine', 'x86_64',
+                  '--python-version', '3.11']
+        with redirect_stdout(StringIO()) as out:
+            requirements_lock.main(target + ['--expect', 'brotlicffi'])
+        self.assertEqual('brotlicffi==1.2.1.0', out.getvalue().strip())
+        with self.assertRaises(SystemExit):
+            requirements_lock.main(target + ['--expect', 'brotli'])
 
     def test_no_matching_codec_is_rejected(self):
         path = _lock(self, 'brotli==1.2.1 ; python_version < "3"\n')

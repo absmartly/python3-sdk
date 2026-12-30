@@ -269,10 +269,12 @@ class PublishBatchesTest(unittest.TestCase):
                 override.assert_called_once()
                 self.assertEqual([g.name for g in override.call_args.args[-1].goals], ["a", "b"])
         self.assertEqual(self.requests, [])
+        self.assertEqual(self.logged, [["a", "b"]] * 3)
 
     def test_adjacent_rejections_do_not_block_later_events(self):
         for kind in ("goals", "exposures"):
             with self.subTest(kind=kind):
+                self.logged.clear()
                 delivered = []
 
                 def respond(names):
@@ -295,6 +297,8 @@ class PublishBatchesTest(unittest.TestCase):
                 self.assertEqual(self.context.get_pending_count(), 2)
                 self.respond = lambda names: 200
                 self.context.publish()
+                self.assertEqual([name for batch in self.logged for name in batch],
+                                 delivered + ["bad1", "bad2"])
 
     def test_normal_publish_has_no_recovery_budget(self):
         for i in range(40):
@@ -303,3 +307,51 @@ class PublishBatchesTest(unittest.TestCase):
             self.context.publish()
         self.assertEqual(self.requests, [[str(i)] for i in range(40)])
         self.assertEqual(self.context.get_pending_count(), 0)
+
+    def test_interrupted_retry_keeps_unattempted_rejections_deferred(self):
+        self.respond = lambda names: 413 if any(name.startswith("bad") for name in names) else 200
+        for i in range(4):
+            self.context.track(f"bad{i}", {})
+            self.context.track(f"ok{i}", {})
+        for i in range(3):
+            if i == 2:
+                self.context.track("fresh", {})
+            with self.assertRaises(HTTPError):
+                self.context.publish()
+            self.assertEqual(self.context.get_pending_count(), 4)
+        self.respond = lambda names: 200
+        self.context.publish()
+        self.assertEqual(self.context.get_pending_count(), 0)
+        self.assertEqual([name for batch in self.logged for name in batch], [
+            "ok0", "ok1", "ok2", "ok3", "fresh", "bad0", "bad1", "bad2", "bad3"])
+
+    def test_recovered_goal_progresses_within_deferred_backlog(self):
+        for kind in ("goals", "exposures"):
+            with self.subTest(kind=kind):
+                self.logged.clear()
+                self.respond = lambda names: 413
+                if kind == "goals":
+                    self.context.track("bad1", {})
+                    self.context.track("bad2", {})
+                else:
+                    self.context.track("recover", {})
+                with self.assertRaises(HTTPError):
+                    self.context.publish()
+                if kind == "goals":
+                    self.context.track("recover", {})
+                else:
+                    self.context.get_treatment("bad1")
+                    self.context.get_treatment("bad2")
+                with self.assertRaises(HTTPError):
+                    self.context.publish()
+                self.assertEqual(self.context.get_pending_count(), 3)
+                self.respond = lambda names: 200 if names == ["recover"] else 413
+                for _ in range(3):
+                    with self.assertRaises(HTTPError):
+                        self.context.publish()
+                delivered = self.logged.copy()
+                remaining = self.context.get_pending_count()
+                self.respond = lambda names: 200
+                self.context.publish()
+                self.assertEqual(delivered, [["recover"]])
+                self.assertEqual(remaining, 2)

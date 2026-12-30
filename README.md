@@ -478,7 +478,7 @@ The data parameter depends on the type of event.
 | `Error`    | `Context` receives an error                                | Exception object                            |
 | `Ready`    | `Context` turns ready                                      | `ContextData` used to initialize            |
 | `Refresh`  | `Context.refresh()` method succeeds                        | `ContextData` used to refresh               |
-| `Publish`  | `Context.publish()` method succeeds                        | `PublishEvent` sent to collector            |
+| `Publish`  | The collector accepts a batch, even if a later batch fails | `PublishEvent` for the accepted batch        |
 | `Exposure` | `Context.get_treatment()` method succeeds on first exposure| `Exposure` enqueued for publishing          |
 | `Goal`     | `Context.track()` method succeeds                          | `GoalAchievement` enqueued for publishing   |
 | `Close`    | `Context.close()` method succeeds the first time           | `None`                                      |

@@ -21,22 +21,28 @@ _MAX_RECOVERY_ATTEMPTS = 32
 class Deferred:
     exposures: int = 0
     goals: int = 0
+    cursor: int = 0
 
     def ranges(self, split, total):
         exposures, goals = self.exposures, self.goals
         if goals:
-            yield exposures, split
-            yield split + goals, total
+            yield exposures, split, False
+            yield split + goals, total, False
         else:
-            yield exposures, total
-        if self.exposures != exposures or self.goals != goals:
+            yield exposures, total, False
+        if not exposures and not goals:
             return
-        self.exposures = self.goals = 0
-        if exposures == split:
-            yield 0, split + goals
+        self.cursor %= exposures + goals
+        offset = self.cursor
+        if offset < exposures:
+            yield offset, exposures, True
+            yield split, split + goals, True
+            yield 0, offset, True
         else:
-            yield 0, exposures
-            yield split, split + goals
+            pivot = split + offset - exposures
+            yield pivot, split + goals, True
+            yield 0, exposures, True
+            yield split, pivot, True
 
 
 def publish(handler, context, event, accepted):
@@ -109,7 +115,7 @@ def _send_batches(client, event, accepted, deferred):
     batch_limit = limit
     failure = remote_failure = None
     attempts = _MAX_RECOVERY_ATTEMPTS
-    for start, stop in deferred.ranges(split, total):
+    for start, stop, is_deferred in deferred.ranges(split, total):
         while start < stop:
             end = start + 1
             if end < stop and batch_limit > 1:
@@ -129,6 +135,9 @@ def _send_batches(client, event, accepted, deferred):
                 response = client.http_client.put(client.url, {}, dict(client.headers), body)
                 if response.status_code // 100 == 2:
                     accepted.append((start, end, batch))
+                    if is_deferred:
+                        deferred.exposures -= len(batch.exposures or ())
+                        deferred.goals -= len(batch.goals or ())
                     client._handle_response(response)
                     successes += 1
                     if rejected:
@@ -150,7 +159,9 @@ def _send_batches(client, event, accepted, deferred):
                         continue
                     rejected += 1
                     failure = error
-            if start < split:
+            if is_deferred:
+                deferred.cursor += 1
+            elif start < split:
                 deferred.exposures += 1
             else:
                 deferred.goals += 1

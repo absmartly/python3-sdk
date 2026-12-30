@@ -1310,9 +1310,7 @@ class Context:
             if accepted:
                 pending_exposures, pending_goals = publish_batches.pending(event, accepted)
             deferred.rotate(pending_exposures, pending_goals)
-            count = len(pending_exposures) if pending_exposures else 0
-            if pending_goals:
-                count += len(pending_goals)
+            count = len(pending_exposures or ()) + len(pending_goals or ())
             try:
                 self.event_lock.acquire_write()
                 if pending_exposures:

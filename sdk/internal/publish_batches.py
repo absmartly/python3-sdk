@@ -30,7 +30,11 @@ class Deferred:
         exposures, goals = self.exposures, self.goals
         count = exposures + goals
         if not count:
-            yield 0, total, False
+            if self.goals_first:
+                yield split, total, False
+                yield 0, split, False
+            else:
+                yield 0, total, False
             return
         previous = [(0, exposures), (split, split + goals)]
         if not exposures or (self.retry_goals_first and goals):
@@ -71,7 +75,8 @@ def publish(handler, context, event, accepted, deferred):
         client = handler.client
         if type(client) is Client and "publish" not in vars(client) and \
                 "send_put" not in vars(client) and \
-                type(client.serializer) is DefaultContextEventSerializer:
+                type(client.serializer) is DefaultContextEventSerializer and \
+                "serialize" not in vars(client.serializer):
             return client.executor.submit(_send_batches, client, event, accepted, deferred)
     return handler.publish(context, event)
 
@@ -118,7 +123,8 @@ def _batch_end(event, start, stop, limit, size):
 
 
 def _send_batches(client, event, accepted, deferred):
-    total = len(event.exposures or ()) + len(event.goals or ())
+    split = len(event.exposures or ())
+    total = split + len(event.goals or ())
     limit = max(1, _MAX_MESSAGES // max(1, len(event.units)))
     envelope_size = 0
     if total > 1:
@@ -126,7 +132,7 @@ def _send_batches(client, event, accepted, deferred):
         if envelope_size >= _MAX_BYTES:
             raise ValueError("Publish metadata exceeds the collector size limit")
 
-    split = len(event.exposures or ())
+    goals_first = deferred.goals_first
     rejected = successes = 0
     batch_limit = limit
     failure = remote_failure = None
@@ -146,6 +152,8 @@ def _send_batches(client, event, accepted, deferred):
             else:
                 if remote_failure is not None:
                     if not attempts:
+                        if not is_deferred:
+                            deferred.goals_first = not goals_first
                         raise remote_failure
                     attempts -= 1
                 response = client.http_client.put(client.url, {}, dict(client.headers), body)

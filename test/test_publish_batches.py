@@ -13,9 +13,9 @@ from sdk.json.context_data import ContextData
 
 class PublishBatchesTest(unittest.TestCase):
     def setUp(self):
-        sdk = ABsmartly.create("https://example.invalid", "key", "app", "dev")
-        self.addCleanup(sdk.client.executor.shutdown)
-        self.client = sdk.client
+        self.sdk = ABsmartly.create("https://example.invalid", "key", "app", "dev")
+        self.client = self.sdk.client
+        self.addCleanup(self.client.executor.shutdown)
         self.client.http_client.put = self.put
         config = ContextConfig()
         config.units = {"user": "a", "session": "b"}
@@ -23,7 +23,7 @@ class PublishBatchesTest(unittest.TestCase):
         config.refresh_interval = 0
         data = ContextData()
         data.experiments = []
-        self.context = sdk.create_context_with(config, data)
+        self.context = self.sdk.create_context_with(config, data)
         self.requests = []
         self.sizes = []
         self.respond = lambda names: 200
@@ -260,11 +260,79 @@ class PublishBatchesTest(unittest.TestCase):
         self.assertCountEqual(delivered, [str(i) for i in range(1000)])
 
     def test_recovers_batch_size_after_large_pair(self):
-        self.respond = lambda names: 413 if "big1" in names and "big2" in names else 200
-        for name in ["big1", "big2"] + [str(i) for i in range(2500)]:
+        accepted = []
+
+        def respond(batch):
+            if "big1" in batch and "big2" in batch:
+                return 413
+            accepted.append(batch)
+            return 200
+
+        self.respond = respond
+        names = ["big1", "big2"] + [str(i) for i in range(2500)]
+        for name in names:
             self.context.track(name, {})
         self.context.publish()
+        self.assertEqual(accepted[:2], [["big1"], ["big2"]])
+        self.assertTrue(any(len(batch) > 1 for batch in accepted[2:]))
+        self.assertEqual([name for batch in accepted for name in batch], names)
         self.assertLessEqual(len(self.requests), 33)
+        self.assertEqual(self.context.get_pending_count(), 0)
+
+    def test_both_types_progress_during_singleton_only_recovery(self):
+        delivered = []
+
+        def respond(batch):
+            if len(batch) > 1:
+                return 413
+            delivered.extend(batch)
+            return 200
+
+        self.respond = respond
+        self.context.track("goal", {})
+        names = ["goal"]
+        for i in range(3):
+            for j in range(63):
+                name = f"exp{i}-{j}"
+                names.append(name)
+                self.context.get_treatment(name)
+                if i == 2:
+                    names.append(f"goal{j}")
+                    self.context.track(f"goal{j}", {})
+            before = len(self.requests)
+            accepted = len(delivered)
+            with self.assertRaises(HTTPError) as error:
+                self.context.publish()
+            self.assertEqual(error.exception.response.status_code, 413)
+            attempts = self.requests[before:]
+            first_rejection = next(i for i, batch in enumerate(attempts) if len(batch) > 1)
+            self.assertLessEqual(len(attempts) - first_rejection - 1, 32)
+            self.assertEqual(self.context.get_pending_count(), len(names) - len(delivered))
+            if i == 1:
+                self.assertIn("goal", delivered)
+            elif i == 2:
+                self.assertTrue(any(name.startswith("exp") for name in delivered[accepted:]))
+        self.respond = lambda batch: delivered.extend(batch) or 200
+        self.context.publish()
+        self.assertCountEqual(delivered, names)
+        self.assertEqual(self.context.get_pending_count(), 0)
+
+    def test_instance_serializer_receives_original_request(self):
+        serialize = self.client.serializer.serialize
+        calls = []
+
+        def nonempty(event):
+            if not event.goals and not event.exposures:
+                raise ValueError("empty publish")
+            calls.append([goal.name for goal in event.goals])
+            return serialize(event)
+
+        self.client.serializer.serialize = nonempty
+        self.context.track("a", {})
+        self.context.track("b", {})
+        self.context.publish()
+        self.assertEqual(calls, [["a", "b"]])
+        self.assertEqual(self.requests, calls)
         self.assertEqual(self.context.get_pending_count(), 0)
 
     def test_instance_overrides_receive_original_request(self):
@@ -446,15 +514,12 @@ class PublishBatchesTest(unittest.TestCase):
 
     def test_discarded_queue_does_not_affect_recovered_context(self):
         loading = Future()
-        sdk = ABsmartly.create("https://example.invalid", "key", "app", "dev")
-        self.addCleanup(sdk.client.executor.shutdown)
-        sdk.client.http_client.put = self.put
         config = ContextConfig()
         config.units = {"user": "a"}
         config.publish_delay = -1
         config.refresh_interval = 0
-        with patch.object(sdk.context_data_provider, "get_context_data", return_value=loading) as load:
-            context = sdk.create_context(config)
+        with patch.object(self.sdk.context_data_provider, "get_context_data", return_value=loading) as load:
+            context = self.sdk.create_context(config)
             self.respond = lambda names: 413
             context.track("bad1", {})
             context.track("bad2", {})

@@ -293,7 +293,10 @@ class PublishBatchesTest(unittest.TestCase):
                     self.context.track(f"fresh{i}", {})
                     with self.assertRaises(HTTPError):
                         self.context.publish()
-                self.assertEqual(delivered, ["tail", "fresh0", "fresh1", "fresh2"])
+                if kind == "goals":
+                    self.assertEqual(delivered, ["tail", "fresh0", "fresh1", "fresh2"])
+                else:
+                    self.assertEqual(delivered, ["fresh0", "fresh1", "tail", "fresh2"])
                 self.assertEqual(self.context.get_pending_count(), 2)
                 self.respond = lambda names: 200
                 self.context.publish()
@@ -322,8 +325,9 @@ class PublishBatchesTest(unittest.TestCase):
         self.respond = lambda names: 200
         self.context.publish()
         self.assertEqual(self.context.get_pending_count(), 0)
-        self.assertEqual([name for batch in self.logged for name in batch], [
-            "ok0", "ok1", "ok2", "ok3", "fresh", "bad0", "bad1", "bad2", "bad3"])
+        delivered = [name for batch in self.logged for name in batch]
+        self.assertEqual(delivered[:5], ["ok0", "ok1", "ok2", "ok3", "fresh"])
+        self.assertCountEqual(delivered[5:], ["bad0", "bad1", "bad2", "bad3"])
 
     def test_recovered_goal_progresses_within_deferred_backlog(self):
         for kind in ("goals", "exposures"):
@@ -355,3 +359,57 @@ class PublishBatchesTest(unittest.TestCase):
                 self.context.publish()
                 self.assertEqual(delivered, [["recover"]])
                 self.assertEqual(remaining, 2)
+
+    def test_recovered_goal_progresses_during_continuous_rejections(self):
+        for kind in ("goals", "exposures"):
+            with self.subTest(kind=kind):
+                self.logged.clear()
+                self.respond = lambda names: 413
+                self.context.track("recover", {})
+                with self.assertRaises(HTTPError):
+                    self.context.publish()
+                self.respond = lambda names: 413 if any(name.startswith("bad") for name in names) else 200
+                for i in range(4):
+                    self.context.track(f"fresh{i}", {})
+                    for j in range(2):
+                        if kind == "goals":
+                            self.context.track(f"bad{i}-{j}", {})
+                        else:
+                            self.context.get_treatment(f"bad{i}-{j}")
+                    with self.assertRaises(HTTPError):
+                        self.context.publish()
+                self.assertCountEqual([name for batch in self.logged for name in batch],
+                                      ["recover", "fresh0", "fresh1", "fresh2", "fresh3"])
+                self.assertEqual(self.context.get_pending_count(), 8)
+                self.respond = lambda names: 200
+                self.context.publish()
+
+    def test_discarded_queue_does_not_affect_recovered_context(self):
+        loading = Future()
+        sdk = ABsmartly.create("https://example.invalid", "key", "app", "dev")
+        self.addCleanup(sdk.client.executor.shutdown)
+        sdk.client.http_client.put = self.put
+        config = ContextConfig()
+        config.units = {"user": "a"}
+        config.publish_delay = -1
+        config.refresh_interval = 0
+        with patch.object(sdk.context_data_provider, "get_context_data", return_value=loading) as load:
+            context = sdk.create_context(config)
+            self.respond = lambda names: 413
+            context.track("bad1", {})
+            context.track("bad2", {})
+            with self.assertRaises(HTTPError):
+                context.publish()
+            loading.set_exception(RuntimeError("fetch failed"))
+            context.publish()
+            self.assertEqual(context.get_pending_count(), 0)
+            data = ContextData()
+            data.experiments = []
+            load.return_value = Future()
+            load.return_value.set_result(data)
+            context.refresh()
+            self.respond = lambda names: 200
+            context.track("good", {})
+            context.close()
+            self.assertEqual(self.requests[-1], ["good"])
+            self.assertEqual(context.get_pending_count(), 0)

@@ -22,30 +22,38 @@ class Deferred:
     exposures: int = 0
     goals: int = 0
     cursor: int = 0
+    goals_first: bool = False
 
     def ranges(self, split, total):
         exposures, goals = self.exposures, self.goals
-        if goals:
-            yield exposures, split, False
-            yield split + goals, total, False
-        else:
-            yield exposures, total, False
-        if not exposures and not goals:
+        count = exposures + goals
+        if not count:
+            yield 0, total, False
             return
-        self.cursor %= exposures + goals
+        self.cursor %= count
         offset = self.cursor
         if offset < exposures:
-            yield offset, exposures, True
-            yield split, split + goals, True
-            yield 0, offset, True
+            previous = [(offset, exposures), (split, split + goals), (0, offset)]
         else:
             pivot = split + offset - exposures
-            yield pivot, split + goals, True
-            yield 0, exposures, True
-            yield split, pivot, True
+            previous = [(pivot, split + goals), (0, exposures), (split, pivot)]
+        if count < total:
+            first, end = previous[0]
+            yield first, first + 1, True
+            previous[0] = first + 1, end
+            if self.goals_first:
+                yield split + goals, total, False
+                yield exposures, split, False
+            elif goals:
+                yield exposures, split, False
+                yield split + goals, total, False
+            else:
+                yield exposures, total, False
+        for start, end in previous:
+            yield start, end, True
 
 
-def publish(handler, context, event, accepted):
+def publish(handler, context, event, accepted, deferred):
     from sdk.default_context_event_handler import DefaultContextEventHandler
     from sdk.default_context_publisher import DefaultContextPublisher
 
@@ -55,8 +63,7 @@ def publish(handler, context, event, accepted):
         if type(client) is Client and "publish" not in vars(client) and \
                 "send_put" not in vars(client) and \
                 type(client.serializer) is DefaultContextEventSerializer:
-            return client.executor.submit(_send_batches, client, event, accepted,
-                                          context._deferred_publish)
+            return client.executor.submit(_send_batches, client, event, accepted, deferred)
     return handler.publish(context, event)
 
 
@@ -163,8 +170,10 @@ def _send_batches(client, event, accepted, deferred):
                 deferred.cursor += 1
             elif start < split:
                 deferred.exposures += 1
+                deferred.goals_first = True
             else:
                 deferred.goals += 1
+                deferred.goals_first = False
             if rejected >= _MAX_REJECTIONS:
                 raise failure
             start = end

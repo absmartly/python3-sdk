@@ -1089,6 +1089,7 @@ class Context:
                     self.pending_count.set(
                         self.pending_count.get() - len(self.exposures))
                     self.exposures.clear()
+                    self._deferred_publish.exposures = 0
                     self.failed = False
                 finally:
                     self.event_lock.release_write()
@@ -1273,6 +1274,8 @@ class Context:
                 result.set_result(None)
                 return result
 
+            deferred = self._deferred_publish
+            self._deferred_publish = publish_batches.Deferred()
             if self.failed:
                 discarded = RuntimeError(
                     f"Discarding {len(self.exposures)} exposures and "
@@ -1315,6 +1318,7 @@ class Context:
                     self.exposures = pending_exposures + self.exposures
                 if pending_goals:
                     self.achievements = pending_goals + self.achievements
+                self._deferred_publish = deferred
                 self.pending_count.set(self.pending_count.get() + count)
             finally:
                 self.event_lock.release_write()
@@ -1322,8 +1326,6 @@ class Context:
         def settle(error):
             if error is not None:
                 restore()
-            else:
-                self._deferred_publish = publish_batches.Deferred()
             try:
                 self.event_lock.acquire_write()
                 if self.flush_future is internal:
@@ -1343,7 +1345,7 @@ class Context:
 
         try:
             event = self._build_publish_event(exposures, achievements)
-            publish_future = publish_batches.publish(self.event_handler, self, event, accepted)
+            publish_future = publish_batches.publish(self.event_handler, self, event, accepted, deferred)
             if publish_future is None:
                 raise RuntimeError("ContextPublisher.publish() returned None")
         except Exception as e:

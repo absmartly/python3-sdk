@@ -721,6 +721,7 @@ class Context:
         self.refresh_future: Optional[Future] = None
         self.closing_future: Optional[Future] = None
         self.flush_future: Optional[Future] = None
+        self._deferred_publish = publish_batches.Deferred()
         self._close_lock = threading.Lock()
 
         self.refresh_timer: Optional[threading.Timer] = None
@@ -1305,7 +1306,9 @@ class Context:
             pending_exposures, pending_goals = exposures, achievements
             if accepted:
                 pending_exposures, pending_goals = publish_batches.pending(event, accepted)
-            count = len(pending_exposures or ()) + len(pending_goals or ())
+            count = len(pending_exposures) if pending_exposures else 0
+            if pending_goals:
+                count += len(pending_goals)
             try:
                 self.event_lock.acquire_write()
                 if pending_exposures:
@@ -1319,6 +1322,8 @@ class Context:
         def settle(error):
             if error is not None:
                 restore()
+            else:
+                self._deferred_publish = publish_batches.Deferred()
             try:
                 self.event_lock.acquire_write()
                 if self.flush_future is internal:

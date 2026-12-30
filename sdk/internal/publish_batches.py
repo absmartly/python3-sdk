@@ -1,5 +1,6 @@
 import copy
 import json
+from dataclasses import dataclass
 
 import jsons
 
@@ -13,6 +14,29 @@ _TARGET_BYTES = 9 << 20
 _MAX_BYTES = 10 << 20
 _MAX_MESSAGES = 9000
 _MAX_REJECTIONS = 2
+_MAX_RECOVERY_ATTEMPTS = 32
+
+
+@dataclass
+class Deferred:
+    exposures: int = 0
+    goals: int = 0
+
+    def ranges(self, split, total):
+        exposures, goals = self.exposures, self.goals
+        if goals:
+            yield exposures, split
+            yield split + goals, total
+        else:
+            yield exposures, total
+        if self.exposures != exposures or self.goals != goals:
+            return
+        self.exposures = self.goals = 0
+        if exposures == split:
+            yield 0, split + goals
+        else:
+            yield 0, exposures
+            yield split, split + goals
 
 
 def publish(handler, context, event, accepted):
@@ -25,7 +49,8 @@ def publish(handler, context, event, accepted):
         if type(client) is Client and "publish" not in vars(client) and \
                 "send_put" not in vars(client) and \
                 type(client.serializer) is DefaultContextEventSerializer:
-            return client.executor.submit(_send_batches, client, event, accepted)
+            return client.executor.submit(_send_batches, client, event, accepted,
+                                          context._deferred_publish)
     return handler.publish(context, event)
 
 
@@ -40,7 +65,7 @@ def _batch(event: PublishEvent, start: int, end: int) -> PublishEvent:
 def pending(event, accepted):
     exposures, goals = [], []
     start = 0
-    for first, end, _ in accepted:
+    for first, end, _ in sorted(accepted):
         gap = _batch(event, start, first)
         exposures.extend(gap.exposures or ())
         goals.extend(gap.goals or ())
@@ -51,11 +76,10 @@ def pending(event, accepted):
     return exposures, goals
 
 
-def _batch_end(event, start, limit, size):
+def _batch_end(event, start, stop, limit, size):
     split = len(event.exposures or ())
-    total = split + len(event.goals or ())
     end = start
-    while end < total and end - start < limit:
+    while end < stop and end - start < limit:
         exposure = end < split
         item = event.exposures[end] if exposure else event.goals[end - split]
         if end == start or end == split:
@@ -71,7 +95,7 @@ def _batch_end(event, start, limit, size):
     return end
 
 
-def _send_batches(client, event, accepted):
+def _send_batches(client, event, accepted, deferred):
     total = len(event.exposures or ()) + len(event.goals or ())
     limit = max(1, _MAX_MESSAGES // max(1, len(event.units)))
     envelope_size = 0
@@ -80,39 +104,58 @@ def _send_batches(client, event, accepted):
         if envelope_size >= _MAX_BYTES:
             raise ValueError("Publish metadata exceeds the collector size limit")
 
-    start = rejected = 0
+    split = len(event.exposures or ())
+    rejected = successes = 0
     batch_limit = limit
-    failure = None
-    while start < total:
-        end = start + 1
-        if end < total and batch_limit > 1:
-            end = _batch_end(event, start, batch_limit, envelope_size)
-        batch = _batch(event, start, end)
-        body = client.serializer.serialize(batch)
-        if end - start > 1 and len(body) > _TARGET_BYTES:
-            batch_limit = (end - start + 1) // 2
-            continue
-        if len(body) > _MAX_BYTES:
-            failure = ValueError("Publish event exceeds the collector size limit")
-        else:
-            response = client.http_client.put(client.url, {}, dict(client.headers), body)
-            if response.status_code // 100 == 2:
-                accepted.append((start, end, batch))
-                if rejected:
-                    batch_limit = limit
-                rejected = 0
-            try:
-                client._handle_response(response)
-            except Exception as error:
-                if response.status_code != 413:
-                    raise
-                if end - start > 1:
-                    batch_limit = (end - start + 1) // 2
+    failure = remote_failure = None
+    attempts = _MAX_RECOVERY_ATTEMPTS
+    for start, stop in deferred.ranges(split, total):
+        while start < stop:
+            end = start + 1
+            if end < stop and batch_limit > 1:
+                end = _batch_end(event, start, stop, batch_limit, envelope_size)
+            batch = _batch(event, start, end)
+            body = client.serializer.serialize(batch)
+            if end - start > 1 and len(body) > _TARGET_BYTES:
+                batch_limit = (end - start + 1) // 2
+                continue
+            if len(body) > _MAX_BYTES:
+                failure = ValueError("Publish event exceeds the collector size limit")
+            else:
+                if remote_failure is not None:
+                    if not attempts:
+                        raise remote_failure
+                    attempts -= 1
+                response = client.http_client.put(client.url, {}, dict(client.headers), body)
+                if response.status_code // 100 == 2:
+                    accepted.append((start, end, batch))
+                    client._handle_response(response)
+                    successes += 1
+                    if rejected:
+                        batch_limit = limit
+                    elif successes >= 2 and stop - end > 2 * batch_limit:
+                        batch_limit = min(limit, batch_limit * 2)
+                    rejected = 0
+                    start = end
                     continue
-                rejected += 1
-                if rejected >= _MAX_REJECTIONS:
-                    raise
-                failure = error
-        start = end
+                try:
+                    client._handle_response(response)
+                except Exception as error:
+                    if response.status_code != 413:
+                        raise
+                    remote_failure = error
+                    successes = 0
+                    if end - start > 1:
+                        batch_limit = (end - start + 1) // 2
+                        continue
+                    rejected += 1
+                    failure = error
+            if start < split:
+                deferred.exposures += 1
+            else:
+                deferred.goals += 1
+            if rejected >= _MAX_REJECTIONS:
+                raise failure
+            start = end
     if failure is not None:
         raise failure

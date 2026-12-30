@@ -194,6 +194,32 @@ class LocalServerIntegrationTest(unittest.TestCase):
 
         context.close()
 
+    def test_oversize_publish_and_close_retain_events_without_http(self):
+        for kind in ("event", "metadata"):
+            with self.subTest(kind=kind):
+                context = self._create_context()
+                context.publish_delay = -1
+                value = ["x" * (10 << 20)]
+                if kind == "metadata":
+                    context.set_attribute("large", value)
+                    names = ["first", "second"]
+                    for name in names:
+                        context.track(name, {})
+                else:
+                    names = ["large"]
+                    context.track("large", {"value": value})
+                before = len(RECORDED)
+                for send in (context.publish, context.close):
+                    with self.assertRaisesRegex(ValueError, f"Publish {kind} exceeds"):
+                        send()
+                    self.assertEqual(len(RECORDED), before)
+                    self.assertEqual(context.get_pending_count(), len(names))
+                value.clear()
+                context.close()
+                self.assertEqual(context.get_pending_count(), 0)
+                self.assertEqual([goal["name"] for request in RECORDED[before:]
+                                  for goal in request["body"]["goals"]], names)
+
     @requires_brotli
     def test_http_put_and_post_decode_brotli_acknowledgements(self):
         from urllib3.response import brotli

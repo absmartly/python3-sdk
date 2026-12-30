@@ -19,7 +19,7 @@ from sdk.internal.lock.atomic_bool import AtomicBool
 from sdk.internal.lock.atomic_int import AtomicInt
 from sdk.internal.lock.concurrency import Concurrency
 from sdk.internal.lock.read_write_lock import ReadWriteLock
-from sdk.internal import switchback_assigner, switchback_serving
+from sdk.internal import publish_batches, switchback_assigner, switchback_serving
 from sdk.internal.variant_assigner import VariantAssigner
 from sdk.json.attribute import Attribute
 from sdk.json.context_data import ContextData
@@ -721,6 +721,7 @@ class Context:
         self.refresh_future: Optional[Future] = None
         self.closing_future: Optional[Future] = None
         self.flush_future: Optional[Future] = None
+        self._deferred_publish = publish_batches.Deferred()
         self._close_lock = threading.Lock()
 
         self.refresh_timer: Optional[threading.Timer] = None
@@ -1088,6 +1089,7 @@ class Context:
                     self.pending_count.set(
                         self.pending_count.get() - len(self.exposures))
                     self.exposures.clear()
+                    self._deferred_publish.exposures = 0
                     self.failed = False
                 finally:
                     self.event_lock.release_write()
@@ -1272,6 +1274,8 @@ class Context:
                 result.set_result(None)
                 return result
 
+            deferred = self._deferred_publish
+            self._deferred_publish = publish_batches.Deferred()
             if self.failed:
                 discarded = RuntimeError(
                     f"Discarding {len(self.exposures)} exposures and "
@@ -1299,14 +1303,22 @@ class Context:
             result.set_result(None)
             return result
 
+        accepted = []
+
         def restore():
+            pending_exposures, pending_goals = exposures, achievements
+            if accepted:
+                pending_exposures, pending_goals = publish_batches.pending(event, accepted)
+            deferred.rotate(pending_exposures, pending_goals)
+            count = len(pending_exposures or ()) + len(pending_goals or ())
             try:
                 self.event_lock.acquire_write()
-                if exposures:
-                    self.exposures = exposures + self.exposures
-                if achievements:
-                    self.achievements = achievements + self.achievements
-                self.pending_count.set(self.pending_count.get() + event_count)
+                if pending_exposures:
+                    self.exposures = pending_exposures + self.exposures
+                if pending_goals:
+                    self.achievements = pending_goals + self.achievements
+                self._deferred_publish = deferred
+                self.pending_count.set(self.pending_count.get() + count)
             finally:
                 self.event_lock.release_write()
 
@@ -1319,8 +1331,11 @@ class Context:
                     self.flush_future = None
             finally:
                 self.event_lock.release_write()
+            for _, _, batch in accepted:
+                self.log_event(EventType.PUBLISH, batch)
             if error is None:
-                self.log_event(EventType.PUBLISH, event)
+                if not accepted:
+                    self.log_event(EventType.PUBLISH, event)
                 internal.set_result(None)
             else:
                 self.log_error(error)
@@ -1329,7 +1344,7 @@ class Context:
 
         try:
             event = self._build_publish_event(exposures, achievements)
-            publish_future = self.event_handler.publish(self, event)
+            publish_future = publish_batches.publish(self.event_handler, self, event, accepted, deferred)
             if publish_future is None:
                 raise RuntimeError("ContextPublisher.publish() returned None")
         except Exception as e:

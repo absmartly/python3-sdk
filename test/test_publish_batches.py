@@ -340,25 +340,26 @@ class PublishBatchesTest(unittest.TestCase):
         self.assertEqual(delivered[:5], ["ok0", "ok1", "ok2", "ok3", "fresh"])
         self.assertCountEqual(delivered[5:], ["bad0", "bad1", "bad2", "bad3"])
 
-    def test_recovered_goal_progresses_within_deferred_backlog(self):
-        for kind in ("goals", "exposures"):
+    def test_recovered_event_progresses_within_deferred_backlog(self):
+        for kind in ("goals", "exposures", "mixed"):
             with self.subTest(kind=kind):
                 self.logged.clear()
                 self.respond = lambda names: 413
-                if kind == "goals":
-                    self.context.track("bad1", {})
-                    self.context.track("bad2", {})
-                else:
+                if kind == "mixed":
                     self.context.track("recover", {})
-                with self.assertRaises(HTTPError):
-                    self.context.publish()
-                if kind == "goals":
-                    self.context.track("recover", {})
+                    with self.assertRaises(HTTPError):
+                        self.context.publish()
+                    self.context.get_treatment("mixed1")
+                    self.context.get_treatment("mixed2")
                 else:
-                    self.context.get_treatment("bad1")
-                    self.context.get_treatment("bad2")
-                with self.assertRaises(HTTPError):
-                    self.context.publish()
+                    for name in ("bad1", "bad2", "recover"):
+                        if kind == "goals":
+                            self.context.track(name, {})
+                        else:
+                            self.context.get_treatment(name)
+                for _ in range(3):
+                    with self.assertRaises(HTTPError):
+                        self.context.publish()
                 self.assertEqual(self.context.get_pending_count(), 3)
                 self.respond = lambda names: 200 if names == ["recover"] else 413
                 for _ in range(3):
@@ -370,6 +371,19 @@ class PublishBatchesTest(unittest.TestCase):
                 self.context.publish()
                 self.assertEqual(delivered, [["recover"]])
                 self.assertEqual(remaining, 2)
+
+    def test_repeated_exposure_rejections_do_not_duplicate_confirmed_events(self):
+        self.respond = lambda names: 413 if any(name.startswith("bad") for name in names) else 200
+        for group in (("bad1",), ("bad2",), ("ok1",), ("bad3", "ok2")):
+            for name in group:
+                self.context.get_treatment(name)
+            with self.assertRaises(HTTPError):
+                self.context.publish()
+        self.respond = lambda names: 200
+        self.context.publish()
+        self.assertCountEqual([name for batch in self.logged for name in batch],
+                              ["bad1", "bad2", "ok1", "bad3", "ok2"])
+        self.assertEqual(self.context.get_pending_count(), 0)
 
     def test_recovered_event_progresses_during_continuous_rejections(self):
         for recover, kind in (("goal", "goals"), ("goal", "exposures"), ("exposure", "goals")):

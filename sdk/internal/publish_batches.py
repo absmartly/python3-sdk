@@ -21,7 +21,9 @@ _MAX_RECOVERY_ATTEMPTS = 32
 class Deferred:
     exposures: int = 0
     goals: int = 0
-    cursor: int = 0
+    retried_exposures: int = 0
+    retried_goals: int = 0
+    retry_goals_first: bool = False
     goals_first: bool = False
 
     def ranges(self, split, total):
@@ -30,13 +32,10 @@ class Deferred:
         if not count:
             yield 0, total, False
             return
-        self.cursor %= count
-        offset = self.cursor
-        if offset < exposures:
-            previous = [(offset, exposures), (split, split + goals), (0, offset)]
-        else:
-            pivot = split + offset - exposures
-            previous = [(pivot, split + goals), (0, exposures), (split, pivot)]
+        previous = [(0, exposures), (split, split + goals)]
+        if not exposures or (self.retry_goals_first and goals):
+            previous.reverse()
+        self.retry_goals_first = previous[0][0] < split
         if count < total:
             first, end = previous[0]
             yield first, first + 1, True
@@ -51,6 +50,16 @@ class Deferred:
                 yield exposures, total, False
         for start, end in previous:
             yield start, end, True
+
+    def rotate(self, exposures, goals):
+        if self.retried_exposures:
+            exposures[:self.exposures] = (
+                exposures[self.retried_exposures:self.exposures] + exposures[:self.retried_exposures])
+            self.retried_exposures = 0
+        if self.retried_goals:
+            goals[:self.goals] = (
+                goals[self.retried_goals:self.goals] + goals[:self.retried_goals])
+            self.retried_goals = 0
 
 
 def publish(handler, context, event, accepted, deferred):
@@ -167,7 +176,10 @@ def _send_batches(client, event, accepted, deferred):
                     rejected += 1
                     failure = error
             if is_deferred:
-                deferred.cursor += 1
+                if start < split:
+                    deferred.retried_exposures += 1
+                else:
+                    deferred.retried_goals += 1
             elif start < split:
                 deferred.exposures += 1
                 deferred.goals_first = True

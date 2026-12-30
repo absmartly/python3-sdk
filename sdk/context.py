@@ -1309,6 +1309,7 @@ class Context:
             pending_exposures, pending_goals = exposures, achievements
             if accepted:
                 pending_exposures, pending_goals = publish_batches.pending(event, accepted)
+            deferred.rotate(pending_exposures, pending_goals)
             count = len(pending_exposures) if pending_exposures else 0
             if pending_goals:
                 count += len(pending_goals)

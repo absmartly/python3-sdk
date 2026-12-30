@@ -225,7 +225,7 @@ class PublishBatchesTest(unittest.TestCase):
         self.respond = lambda names: 200
         self.context.publish()
         self.assertEqual([name for batch in self.logged for name in batch], [
-            "ok1", "ok2", "exp0", "goal0", "exp1", "goal1", "exp2", "goal2", "bad1", "bad2"])
+            "ok1", "ok2", "exp0", "goal0", "exp1", "goal1", "exp2", "goal2", "bad2", "bad1"])
 
     def test_recovery_budget_counts_successes(self):
         delivered = []
@@ -362,27 +362,58 @@ class PublishBatchesTest(unittest.TestCase):
 
     def test_recovered_goal_progresses_during_continuous_rejections(self):
         for kind in ("goals", "exposures"):
-            with self.subTest(kind=kind):
-                self.logged.clear()
-                self.respond = lambda names: 413
-                self.context.track("recover", {})
-                with self.assertRaises(HTTPError):
-                    self.context.publish()
-                self.respond = lambda names: 413 if any(name.startswith("bad") for name in names) else 200
-                for i in range(4):
-                    self.context.track(f"fresh{i}", {})
-                    for j in range(2):
-                        if kind == "goals":
-                            self.context.track(f"bad{i}-{j}", {})
-                        else:
-                            self.context.get_treatment(f"bad{i}-{j}")
+            for delay in range(4):
+                with self.subTest(kind=kind, delay=delay):
+                    self.logged.clear()
+                    self.respond = lambda names: 413
+                    self.context.track("recover", {})
                     with self.assertRaises(HTTPError):
                         self.context.publish()
-                self.assertCountEqual([name for batch in self.logged for name in batch],
-                                      ["recover", "fresh0", "fresh1", "fresh2", "fresh3"])
-                self.assertEqual(self.context.get_pending_count(), 8)
-                self.respond = lambda names: 200
-                self.context.publish()
+
+                    def respond(names):
+                        if any(name.startswith("bad") for name in names):
+                            return 413
+                        return 413 if i < delay and "recover" in names else 200
+
+                    self.respond = respond
+                    for i in range(12):
+                        self.context.track(f"fresh{i}", {})
+                        for j in range(2):
+                            if kind == "goals":
+                                self.context.track(f"bad{i}-{j}", {})
+                            else:
+                                self.context.get_treatment(f"bad{delay}-{i}-{j}")
+                        with self.assertRaises(HTTPError):
+                            self.context.publish()
+                    delivered = [name for batch in self.logged for name in batch]
+                    remaining = self.context.get_pending_count()
+                    self.respond = lambda names: 200
+                    self.context.publish()
+                    self.assertCountEqual(delivered, ["recover"] + [f"fresh{i}" for i in range(12)])
+                    self.assertEqual(remaining, 24)
+
+    def test_partial_deferred_recovery_does_not_duplicate_goals(self):
+        rejected = {"exposure", "goal"}
+        self.respond = lambda names: 413 if rejected.intersection(names) else 200
+        self.context.get_treatment("exposure")
+        with self.assertRaises(HTTPError):
+            self.context.publish()
+        self.context.track("goal", {})
+        with self.assertRaises(HTTPError):
+            self.context.publish()
+        rejected.remove("exposure")
+        with self.assertRaises(HTTPError):
+            self.context.publish()
+        self.assertEqual(self.logged, [["exposure"]])
+        self.assertEqual(self.context.get_pending_count(), 1)
+        self.context.track("new1", {})
+        self.context.track("new2", {})
+        with self.assertRaises(HTTPError):
+            self.context.publish()
+        rejected.clear()
+        self.context.publish()
+        self.assertEqual([name for batch in self.logged for name in batch],
+                         ["exposure", "new1", "new2", "goal"])
 
     def test_discarded_queue_does_not_affect_recovered_context(self):
         loading = Future()

@@ -122,6 +122,17 @@ class PublishBatchesTest(unittest.TestCase):
             self.assertGreater(size, 5 << 20)
             self.assertLessEqual(size, 9 << 20)
 
+    def test_batch_fitting_exactly_at_target_stays_together(self):
+        def publish_pair(padding):
+            self.context.track("first", {"value": padding})
+            self.context.track("second", {})
+            self.context.publish()
+
+        publish_pair("")
+        publish_pair("x" * ((9 << 20) - self.sizes[0]))
+        self.assertEqual(self.requests, [["first", "second"], ["first", "second"]])
+        self.assertEqual(self.sizes[1], 9 << 20)
+
     def test_rejected_single(self):
         for name in ("a", "bad", "c", "d"):
             self.context.track(name, {})
@@ -360,20 +371,24 @@ class PublishBatchesTest(unittest.TestCase):
                 self.assertEqual(delivered, [["recover"]])
                 self.assertEqual(remaining, 2)
 
-    def test_recovered_goal_progresses_during_continuous_rejections(self):
-        for kind in ("goals", "exposures"):
+    def test_recovered_event_progresses_during_continuous_rejections(self):
+        for recover, kind in (("goal", "goals"), ("goal", "exposures"), ("exposure", "goals")):
             for delay in range(4):
-                with self.subTest(kind=kind, delay=delay):
+                with self.subTest(recover=recover, kind=kind, delay=delay):
                     self.logged.clear()
                     self.respond = lambda names: 413
-                    self.context.track("recover", {})
+                    name = f"recover{delay}"
+                    if recover == "exposure":
+                        self.context.get_treatment(name)
+                    else:
+                        self.context.track(name, {})
                     with self.assertRaises(HTTPError):
                         self.context.publish()
 
                     def respond(names):
-                        if any(name.startswith("bad") for name in names):
+                        if any(item.startswith("bad") for item in names):
                             return 413
-                        return 413 if i < delay and "recover" in names else 200
+                        return 413 if i < delay and name in names else 200
 
                     self.respond = respond
                     for i in range(12):
@@ -389,7 +404,7 @@ class PublishBatchesTest(unittest.TestCase):
                     remaining = self.context.get_pending_count()
                     self.respond = lambda names: 200
                     self.context.publish()
-                    self.assertCountEqual(delivered, ["recover"] + [f"fresh{i}" for i in range(12)])
+                    self.assertCountEqual(delivered, [name] + [f"fresh{i}" for i in range(12)])
                     self.assertEqual(remaining, 24)
 
     def test_partial_deferred_recovery_does_not_duplicate_goals(self):
